@@ -7,7 +7,7 @@
   "sources": { "kleinanzeigen": true, "wggesucht": true, "immoscout": false },
   "filters": {
     "min_rent_warm": 0,
-    "max_rent_warm": 1300,
+    "max_rent_warm": 650,
     "min_rooms": 1.0,
     "max_rooms": 3.0,
     "min_size_m2": 35,
@@ -18,3 +18,6 @@
     "require_keywords": []
   }
 }
+```[span_0](start_span)[span_0](end_span)
+
+Если хочешь поменять без коммита файла, в Telegram-боте можно отправить `/set filters.max_rent_warm 650` (в следующем прогоне он сам перезапишет `config.json` на раннере)[span_1](start_span)[span_1](end_span).
