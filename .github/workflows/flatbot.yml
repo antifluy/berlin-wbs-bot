@@ -52,4 +52,4 @@ jobs:
             git rebase --abort 2>/dev/null || true
             sleep 3
           done
-          echo "push failed after 3 attempts, state kept in workspace only" >&2
+          echo "push failed after 3 attempts" >&2
