@@ -1,0 +1,48 @@
+name: flatbot
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: flatbot
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: deps
+        run: pip install -r requirements.txt
+
+      - name: run
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: python flatbot.py
+
+      - name: persist state
+        run: |
+          git config user.name "flatbot"
+          git config user.email "flatbot@users.noreply.github.com"
+          if [ -n "$(git status --porcelain state.json config.json portals.json)" ]; then
+            git add state.json config.json portals.json
+            git commit -m "state $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          fi
+          for i in 1 2 3; do
+            if git pull --rebase --autostash origin "${GITHUB_REF_NAME}" && git push; then
+              break
+            fi
+            git rebase --abort 2>/dev/null || true
+            sleep 3
+          done
