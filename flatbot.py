@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Berlin rental bot: Telegram commands + scraped listings, one pass per run.
 
-State (seen ads, subscribers, update offset, portal toggles) lives in state.json
-beside this file, committed back by the workflow so runs are stateless between
-invocations. Portal selectors live in portals.json and are never written by a
-command handler — only by portals.apply_toggles under a lock.
+State (seen ads, subscribers, update offset, portal toggles, learned portal URLs)
+lives in state.json beside this file, committed back by the workflow so runs are
+stateless between invocations. Portal selectors live in portals.json and are
+never written by a command handler — only by portals.apply_toggles under a lock.
+
+Every network loop runs against a hard Deadline so one slow portal cannot push
+the job past the cron interval. A run that exceeds its budget stops early and
+still commits state.
 """
 from __future__ import annotations
 
@@ -34,9 +38,10 @@ STATE_PATH = ROOT / "state.json"
 log = logging.getLogger("flatbot")
 
 MAX_PUSH_PER_RUN = 25
-RUN_BUDGET_SEC = 240
+RUN_BUDGET_SEC = 300
 STATE_KEEP_DAYS = 45
 MAX_SEEN = 20000
+REQUEST_TIMEOUT = 15
 
 DEFAULTS = {
     "bot_token": "",
@@ -87,6 +92,7 @@ HELP = (
     "/sources — какие источники включены\n"
     "/portals — площадки застройщиков и их статус\n"
     "/portal degewo off — включить/выключить площадку\n"
+    "/portal degewo reset — забыть запомненный URL площадки\n"
     "/now — прогнать проверку сразу\n"
     "/pause, /resume\n"
     "/stats\n"
@@ -159,6 +165,8 @@ def load_state() -> dict:
     st.setdefault("paused", False)
     st.setdefault("portal_stats", {})
     st.setdefault("portal_toggles", {})
+    st.setdefault("portal_urls", {})
+    st.setdefault("last_run", 0)
     if not isinstance(st["seen"], dict):
         st["seen"] = {}
     return st
@@ -242,13 +250,16 @@ def _district(text: str) -> str | None:
     return None
 
 
-async def kleinanzeigen(http, cfg) -> list[Ad]:
+async def kleinanzeigen(http, cfg, dl) -> list[Ad]:
     pages = int((cfg.get("pages") or {}).get("kleinanzeigen", 2))
     out: list[Ad] = []
     for page in range(1, pages + 1):
+        if dl.expired():
+            log.warning("kleinanzeigen: deadline hit")
+            break
         url = (f"{KA_BASE}/s-wohnung-mieten/berlin/c203l3331" if page == 1
                else f"{KA_BASE}/s-wohnung-mieten/berlin/seite:{page}/c203l3331")
-        r = await http.get(url, headers=BASE_HEADERS, timeout=25,
+        r = await http.get(url, headers=BASE_HEADERS, timeout=dl.timeout(REQUEST_TIMEOUT),
                            follow_redirects=True)
         if r.status_code != 200:
             raise SourceError(f"kleinanzeigen HTTP {r.status_code}")
@@ -280,12 +291,15 @@ async def kleinanzeigen(http, cfg) -> list[Ad]:
     return out
 
 
-async def wggesucht(http, cfg) -> list[Ad]:
+async def wggesucht(http, cfg, dl) -> list[Ad]:
     pages = int((cfg.get("pages") or {}).get("wggesucht", 1))
     out: list[Ad] = []
     for page in range(pages):
+        if dl.expired():
+            log.warning("wggesucht: deadline hit")
+            break
         url = f"{WGG_BASE}/wohnungen-in-Berlin.8.2.1.{page}.html"
-        r = await http.get(url, headers=BASE_HEADERS, timeout=25,
+        r = await http.get(url, headers=BASE_HEADERS, timeout=dl.timeout(REQUEST_TIMEOUT),
                            follow_redirects=True)
         if r.status_code != 200:
             raise SourceError(f"wggesucht HTTP {r.status_code}")
@@ -320,7 +334,7 @@ async def wggesucht(http, cfg) -> list[Ad]:
     return out
 
 
-async def immoscout(http, cfg) -> list[Ad]:
+async def immoscout(http, cfg, dl) -> list[Ad]:
     f = cfg.get("filters") or {}
     params = {
         "searchType": "radius",
@@ -339,8 +353,8 @@ async def immoscout(http, cfg) -> list[Ad]:
         params["livingspace"] = f"{f['min_size_m2']}.0-"
 
     headers = {"User-Agent": "IS24_Android_App/12.0.0", "Accept": "application/json"}
-    r = await http.get(IS24_API, params=params, headers=headers, timeout=25,
-                       follow_redirects=True)
+    r = await http.get(IS24_API, params=params, headers=headers,
+                       timeout=dl.timeout(REQUEST_TIMEOUT), follow_redirects=True)
     if r.status_code != 200:
         raise SourceError(f"immoscout HTTP {r.status_code}")
 
@@ -429,7 +443,7 @@ def matches(ad: Ad, f: dict) -> bool:
 async def tg_call(http, token: str, method: str, **params):
     url = f"https://api.telegram.org/bot{token}/{method}"
     for attempt in range(4):
-        r = await http.post(url, json=params, timeout=75)
+        r = await http.post(url, json=params, timeout=45)
         if r.status_code == 429:
             retry = (r.json().get("parameters") or {}).get("retry_after", 3)
             await asyncio.sleep(retry)
@@ -514,8 +528,7 @@ async def _ingest(http, cfg, st, ads, first, pushed):
     return pushed, False
 
 
-async def run_cycle(http, cfg, st) -> int:
-    t0 = time.monotonic()
+async def run_cycle(http, cfg, st, dl) -> int:
     first = len(st["seen"]) == 0
     pushed = 0
     scanned = 0
@@ -524,11 +537,11 @@ async def run_cycle(http, cfg, st) -> int:
     for name, fetcher in FETCHERS.items():
         if not (cfg.get("sources") or {}).get(name):
             continue
-        if time.monotonic() - t0 > RUN_BUDGET_SEC:
-            log.warning("time budget hit before %s", name)
+        if dl.expired():
+            log.warning("deadline hit before source %s", name)
             break
         try:
-            ads = await fetcher(http, cfg)
+            ads = await fetcher(http, cfg, dl)
         except Exception as exc:
             log.warning("%s failed: %s", name, exc)
             continue
@@ -537,40 +550,45 @@ async def run_cycle(http, cfg, st) -> int:
         pushed, capped = await _ingest(http, cfg, st, ads, first, pushed)
         if capped:
             return pushed
-        await asyncio.sleep(1.0 + random.random())
+        await asyncio.sleep(0.8 + random.random() * 0.5)
 
     for name in portals.enabled_names():
-        if time.monotonic() - t0 > RUN_BUDGET_SEC:
-            log.warning("time budget hit before portal %s", name)
+        if dl.expired():
+            log.warning("deadline hit before portal %s", name)
             break
+        cached = (st.get("portal_urls") or {}).get(name)
         try:
-            raw = await portals.fetch(http, name)
+            raw, used = await portals.fetch(http, name, cached_url=cached, dl=dl)
             ads = _to_ads(raw)
         except portals.PortalEmpty as exc:
             log.warning("portal %s EMPTY: %s", name, exc)
             stats[name] = {"count": 0, "status": "empty",
-                           "error": str(exc)[:160], "ts": int(time.time())}
+                           "error": str(exc)[:200], "ts": int(time.time()),
+                           "url": cached or ""}
             continue
         except httpx.HTTPError as exc:
             log.warning("portal %s NET: %s", name, exc)
             stats[name] = {"count": 0, "status": "net",
-                           "error": f"{type(exc).__name__}: {exc}"[:160],
-                           "ts": int(time.time())}
+                           "error": f"{type(exc).__name__}: {exc}"[:200],
+                           "ts": int(time.time()), "url": cached or ""}
             continue
         except Exception as exc:
             log.warning("portal %s failed: %s", name, exc)
             stats[name] = {"count": 0, "status": "error",
-                           "error": str(exc)[:160], "ts": int(time.time())}
+                           "error": str(exc)[:200], "ts": int(time.time()),
+                           "url": cached or ""}
             continue
+        st.setdefault("portal_urls", {})[name] = used
         stats[name] = {"count": len(ads), "status": "ok", "error": "",
-                       "ts": int(time.time())}
+                       "ts": int(time.time()), "url": used}
         scanned += len(ads)
-        log.info("portal %s: %d ads", name, len(ads))
+        log.info("portal %s: %d ads from %s", name, len(ads), used)
         pushed, capped = await _ingest(http, cfg, st, ads, first, pushed)
         if capped:
             return pushed
 
-    log.info("done: scanned %d, pushed %d", scanned, pushed)
+    log.info("done: scanned %d, pushed %d, %.0fs", scanned, pushed,
+             RUN_BUDGET_SEC - dl.left())
     return pushed
 
 
@@ -612,7 +630,7 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
         if chat_id not in st["subs"]:
             st["subs"].append(chat_id)
         await send(http, cfg, chat_id,
-                   "Подписал. Проверка раз в ~10 минут (cron GitHub).\n\n" + HELP)
+                   "Подписал. Проверка по cron GitHub, обычно раз в 10–25 минут.\n\n" + HELP)
     elif cmd == "/stop":
         st["subs"] = [c for c in st["subs"] if c != chat_id]
         await send(http, cfg, chat_id, "Отписал. Вернёшься — /start.")
@@ -639,6 +657,10 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
             mark = "вкл " if p.get("enabled") else "выкл"
             status = stat.get("status") or ("—" if not stat else "?")
             tail = f" · {stat.get('count', 0)} шт · {status}" if stat else ""
+            u = stat.get("url") or ""
+            if u:
+                path = "/" + u.split("/", 3)[-1] if u.count("/") >= 3 else u
+                tail += f" · {path[:44]}"
             if stat.get("error") and status != "ok":
                 tail += f"\n     {stat['error']}"
             rows.append(f"{mark}  {name}{tail}")
@@ -650,21 +672,37 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
         await send(http, cfg, chat_id, "<pre>" + html.escape("\n".join(rows)) + "</pre>")
     elif cmd == "/portal":
         parts = rest.split()
-        if len(parts) != 2 or parts[1].lower() not in ("on", "off", "вкл", "выкл"):
-            await send(http, cfg, chat_id, "Формат: /portal degewo on")
+        verb = parts[1].lower() if len(parts) == 2 else ""
+        if len(parts) != 2 or verb not in ("on", "off", "вкл", "выкл", "reset"):
+            await send(http, cfg, chat_id,
+                       "Формат: /portal degewo on | off | reset\n"
+                       "reset сбрасывает запомненный рабочий URL")
             return False
         name = parts[0]
-        flag = parts[1].lower() in ("on", "вкл")
-        if not portals.toggle_intent(name, flag):
+        if not portals.toggle_intent(name, False):
             await send(http, cfg, chat_id, "нет такого портала")
             return False
+        if verb == "reset":
+            st.get("portal_urls", {}).pop(name, None)
+            st.get("portal_stats", {}).pop(name, None)
+            await send(http, cfg, chat_id,
+                       f"{name}: кеш URL и статус сброшены")
+            return False
+        flag = verb in ("on", "вкл")
         st.setdefault("portal_toggles", {})[name] = flag
         await send(http, cfg, chat_id,
                    f"{name} → {'вкл' if flag else 'выкл'}, применится в следующем прогоне")
     elif cmd == "/stats":
+        last = int(st.get("last_run") or 0)
+        when = (time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(last))
+                if last else "ещё не было")
+        ok = sum(1 for v in (st.get("portal_stats") or {}).values()
+                 if (v or {}).get("status") == "ok")
         await send(http, cfg, chat_id,
                    f"в базе: {len(st['seen'])} объявлений\n"
-                   f"подписчиков: {len(st['subs'])}")
+                   f"подписчиков: {len(st['subs'])}\n"
+                   f"порталов ok: {ok}\n"
+                   f"последний прогон: {when}")
     elif cmd == "/set":
         await cmd_set(http, cfg, chat_id, rest)
     else:
@@ -703,17 +741,24 @@ def setup_logging():
 
 async def one_pass():
     setup_logging()
+    t_start = time.time()
+    log.info("run start pid=%s budget=%ss", os.getpid(), RUN_BUDGET_SEC)
     cfg = load_config()
     st = load_state()
+    dl = portals.Deadline(RUN_BUDGET_SEC)
     async with httpx.AsyncClient(follow_redirects=True,
-                                 timeout=httpx.Timeout(30.0)) as http:
+                                 timeout=httpx.Timeout(REQUEST_TIMEOUT)) as http:
         force = await poll_updates(http, cfg, st)
         changed = portals.apply_toggles(st)
         if changed:
             log.info("portal toggles applied: %s", ", ".join(changed))
         if force or not st.get("paused"):
-            await run_cycle(http, cfg, st)
+            await run_cycle(http, cfg, st, dl)
+        else:
+            log.info("paused, skipping cycle")
+    st["last_run"] = int(t_start)
     save_state(st)
+    log.info("run end in %.1fs", time.time() - t_start)
 
 
 async def loop_mode():
@@ -730,7 +775,12 @@ async def loop_mode():
 if __name__ == "__main__":
     args = sys.argv[1:]
     try:
-        if "--probe-all" in args:
+        if "--discover-all" in args:
+            asyncio.run(portals.discover_all())
+        elif "--discover" in args:
+            i = args.index("--discover")
+            asyncio.run(portals.discover(args[i + 1] if i + 1 < len(args) else ""))
+        elif "--probe-all" in args:
             asyncio.run(portals.probe_all())
         elif "--probe" in args:
             i = args.index("--probe")
