@@ -3,10 +3,14 @@ name: probe
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "probe | discover | probe-all | discover-all"
+        required: true
+        default: "probe-all"
       portal:
-        description: "имя портала (пусто = все)"
+        description: "portal name (for probe / discover)"
         required: false
-        default: ""
+        default: "degewo"
 
 jobs:
   probe:
@@ -18,10 +22,13 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - name: probe
+      - env:
+          PYTHONUNBUFFERED: "1"
         run: |
-          if [ -n "${{ inputs.portal }}" ]; then
-            python flatbot.py --probe "${{ inputs.portal }}"
-          else
-            python flatbot.py --probe-all
-          fi
+          case "${{ inputs.mode }}" in
+            probe-all)    python flatbot.py --probe-all ;;
+            discover-all) python flatbot.py --discover-all ;;
+            probe)        python flatbot.py --probe "${{ inputs.portal }}" ;;
+            discover)     python flatbot.py --discover "${{ inputs.portal }}" ;;
+            *)            echo "unknown mode: ${{ inputs.mode }}"; exit 1 ;;
+          esac
