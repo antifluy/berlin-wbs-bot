@@ -1,0 +1,7 @@
+state.json.tmp
+config.json.tmp
+portals.json.*.tmp
+portals.lock
+bot.log
+__pycache__/
+*.pyc
