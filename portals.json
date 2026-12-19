@@ -1,14 +1,20 @@
 {
   "portals": {
     "degewo": {
-      "enabled": true,
+      "enabled": false,
       "kind": "html",
       "url": "https://www.degewo.de/suche/immobilien/",
+      "discover_from": "https://www.degewo.de/",
+      "url_candidates": [
+        "https://www.degewo.de/immobiliensuche",
+        "https://www.degewo.de/de/immobilien",
+        "https://www.degewo.de/wohnungssuche"
+      ],
       "pages": 2,
       "page_url": "https://www.degewo.de/suche/immobilien/?seite={page}",
-      "card": "article.immobilie|div.immobilie|li.immobilie|div.teaser|div.card",
+      "card": "article.immobilie|div.immobilie|li.immobilie|div.teaser|div.card|article",
       "link": "a[href]",
-      "href_re": "/(immobilien|immobiliensuche|angebot)[^\"']*\\d",
+      "href_re": "/(immobilien|immobiliensuche|angebot|wohnung|objekt)[^\"']*\\d",
       "id_re": "([0-9]{4,})",
       "title": "h2|h3|h4",
       "price": ".preis|.price|.kaltmiete",
@@ -18,14 +24,18 @@
       "delay": 1.2
     },
     "howoge": {
-      "enabled": true,
+      "enabled": false,
       "kind": "html",
       "url": "https://www.howoge.de/wohnungssuche.html",
-      "pages": 2,
-      "page_url": "https://www.howoge.de/wohnungssuche.html?page={page}",
-      "card": "div.immobilie|article|li.objekt|div.teaser|div.card",
+      "discover_from": "https://www.howoge.de/",
+      "url_candidates": [
+        "https://www.howoge.de/immobiliensuche.html",
+        "https://www.howoge.de/wohnungen/wohnungssuche.html"
+      ],
+      "pages": 1,
+      "card": "div.immobilie|article|li.objekt|div.teaser|div.card|div[class*=object]",
       "link": "a[href]",
-      "href_re": "/(wohnungssuche|immobilie|objekt)[^\"']*\\d",
+      "href_re": "/(wohnungssuche|immobilie|objekt|wohnung)[^\"']*\\d",
       "id_re": "([0-9]{4,})",
       "title": "h2|h3|h4",
       "price": ".preis|.price",
@@ -38,6 +48,8 @@
       "enabled": true,
       "kind": "html",
       "url": "https://www.gewobag.de/immobiliensuche/",
+      "discover_from": "https://www.gewobag.de/",
+      "url_candidates": [],
       "pages": 2,
       "page_url": "https://www.gewobag.de/immobiliensuche/?seite={page}",
       "card": "div.immobilie|article|li.objekt|div.teaser|div.card",
@@ -55,11 +67,15 @@
       "enabled": true,
       "kind": "html",
       "url": "https://www.wbm.de/wohnungen-berlin/angebote/",
+      "discover_from": "https://www.wbm.de/",
+      "url_candidates": [
+        "https://www.wbm.de/mieten/wohnungssuche/"
+      ],
       "pages": 2,
       "page_url": "https://www.wbm.de/wohnungen-berlin/angebote/?tx_wbmsolr_pi1%5Bpage%5D={page}",
-      "card": "article|div.immobilie|li.objekt|div.teaser|div.card",
+      "card": "article|div.immobilie|li.objekt|div.teaser|div.card|div[class*=teaser]",
       "link": "a[href]",
-      "href_re": "/(angebote|immobilie|wohnung|objekt)[^\"']*\\d",
+      "href_re": "/(angebote|immobilie|wohnung|objekt|mietangebot)[^\"']*",
       "id_re": "([0-9]{4,})",
       "title": "h2|h3|h4",
       "price": ".preis|.price",
@@ -72,6 +88,8 @@
       "enabled": true,
       "kind": "html",
       "url": "https://www.gesobau.de/mieten/wohnungssuche.html",
+      "discover_from": "https://www.gesobau.de/",
+      "url_candidates": [],
       "pages": 2,
       "page_url": "https://www.gesobau.de/mieten/wohnungssuche.html?page={page}",
       "card": "article|div.immobilie|li.objekt|div.teaser|div.card",
@@ -89,11 +107,18 @@
       "enabled": false,
       "kind": "html",
       "url": "https://www.stadtundland.de/immobiliensuche",
+      "discover_from": "https://www.stadtundland.de/",
+      "url_candidates": [
+        "https://www.stadtundland.de/immobiliensuche/",
+        "https://www.stadtundland.de/de/immobiliensuche",
+        "https://www.stadtundland.de/wohnungssuche",
+        "https://www.stadtundland.de/mieten"
+      ],
       "pages": 2,
       "page_url": "https://www.stadtundland.de/immobiliensuche?page={page}",
       "card": "article|div.immobilie|li.objekt|div.teaser|div.card",
       "link": "a[href]",
-      "href_re": "/(immobilie|immobiliensuche|objekt|angebot)[^\"']*\\d",
+      "href_re": "/(immobilie|immobiliensuche|objekt|angebot|wohnung)[^\"']*\\d",
       "id_re": "([0-9]{4,})",
       "title": "h2|h3|h4",
       "price": ".preis|.price",
@@ -106,6 +131,8 @@
       "enabled": false,
       "kind": "next",
       "url": "https://www.vonovia.de/zuhause-finden/immobilien?city=Berlin",
+      "discover_from": "https://www.vonovia.de/",
+      "url_candidates": [],
       "pages": 1,
       "items": "props.pageProps.initialState.search.resultList",
       "url_field": "detailUrl",
@@ -116,12 +143,7 @@
       "size_field": "livingSpace",
       "rooms_field": "rooms",
       "district_field": "address.city",
-      "district_fields": [
-        "address.district",
-        "address.street",
-        "address.zip",
-        "address.city"
-      ],
+      "district_fields": ["address.district", "address.street", "address.zip", "address.city"],
       "zip_field": "address.zip",
       "id_re": "([0-9]{4,})"
     },
@@ -129,6 +151,8 @@
       "enabled": false,
       "kind": "next",
       "url": "https://www.deutsche-wohnen.com/mieten/wohnungssuche",
+      "discover_from": "https://www.deutsche-wohnen.com/",
+      "url_candidates": [],
       "pages": 1,
       "items": "props.pageProps.initialState.search.resultList",
       "url_field": "detailUrl",
@@ -139,12 +163,7 @@
       "size_field": "livingSpace",
       "rooms_field": "rooms",
       "district_field": "address.city",
-      "district_fields": [
-        "address.district",
-        "address.street",
-        "address.zip",
-        "address.city"
-      ],
+      "district_fields": ["address.district", "address.street", "address.zip", "address.city"],
       "zip_field": "address.zip",
       "id_re": "([0-9]{4,})"
     }
