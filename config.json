@@ -1,0 +1,20 @@
+{
+  "bot_token": "",
+  "poll_interval_sec": 180,
+  "silent_first_run": true,
+  "radius_km": 10,
+  "pages": { "kleinanzeigen": 2, "wggesucht": 1 },
+  "sources": { "kleinanzeigen": true, "wggesucht": true, "immoscout": false },
+  "filters": {
+    "min_rent_warm": 0,
+    "max_rent_warm": 1300,
+    "min_rooms": 1.0,
+    "max_rooms": 3.0,
+    "min_size_m2": 35,
+    "max_size_m2": 150,
+    "require_price": true,
+    "districts": [],
+    "exclude_keywords": ["WG-Zimmer", "Tauschwohnung", "Untermiete", "Zwischenmiete", "nur an Frauen", "Seniorenwohnung"],
+    "require_keywords": []
+  }
+}
