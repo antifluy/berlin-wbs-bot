@@ -2,7 +2,7 @@ name: flatbot
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "2,12,22,32,42,52 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -15,9 +15,11 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -29,20 +31,25 @@ jobs:
       - name: run
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          PYTHONUNBUFFERED: "1"
         run: python flatbot.py
 
       - name: persist state
+        if: always()
         run: |
           git config user.name "flatbot"
           git config user.email "flatbot@users.noreply.github.com"
-          if [ -n "$(git status --porcelain state.json config.json portals.json)" ]; then
-            git add state.json config.json portals.json
+          git add -A state.json config.json portals.json 2>/dev/null || true
+          if ! git diff --cached --quiet; then
             git commit -m "state $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          else
+            echo "no state changes"
           fi
           for i in 1 2 3; do
             if git pull --rebase --autostash origin "${GITHUB_REF_NAME}" && git push; then
-              break
+              exit 0
             fi
             git rebase --abort 2>/dev/null || true
             sleep 3
           done
+          echo "push failed after 3 attempts, state kept in workspace only" >&2
