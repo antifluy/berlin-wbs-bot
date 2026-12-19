@@ -86,7 +86,7 @@
       "delay": 1.2
     },
     "stadtundland": {
-      "enabled": true,
+      "enabled": false,
       "kind": "html",
       "url": "https://www.stadtundland.de/immobiliensuche",
       "pages": 2,
@@ -116,7 +116,12 @@
       "size_field": "livingSpace",
       "rooms_field": "rooms",
       "district_field": "address.city",
-      "district_fields": ["address.district", "address.street", "address.zip", "address.city"],
+      "district_fields": [
+        "address.district",
+        "address.street",
+        "address.zip",
+        "address.city"
+      ],
       "zip_field": "address.zip",
       "id_re": "([0-9]{4,})"
     },
@@ -134,7 +139,12 @@
       "size_field": "livingSpace",
       "rooms_field": "rooms",
       "district_field": "address.city",
-      "district_fields": ["address.district", "address.street", "address.zip", "address.city"],
+      "district_fields": [
+        "address.district",
+        "address.street",
+        "address.zip",
+        "address.city"
+      ],
       "zip_field": "address.zip",
       "id_re": "([0-9]{4,})"
     }
