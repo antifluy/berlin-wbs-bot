@@ -2,13 +2,13 @@
 """Config-driven scraper for Berlin developer/landlord portals.
 
 Selectors live in portals.json, not in Python: a broken portal gets fixed by
-editing JSON from a phone. `--probe <name>` prints what the page actually looks
-like, so a selector can be corrected in one pass instead of guessing.
+editing JSON from a phone. `--probe <name>` shows what the page really returns;
+`--discover <name>` finds the live search URL when a portal moves.
 
-Failure policy: one portal failing never aborts the run. Every fetch distinguishes
-"the site said no" (PortalError), "the network said no" (httpx.HTTPError), and
-"the site said 200 but the list was empty" (PortalEmpty) — because a captcha page
-looks exactly like a quiet market if you only count results.
+Failure policy: one portal failing never aborts the run. Every fetch separates
+"the site said no" (PortalError), "the network said no" (httpx.HTTPError) and
+"the site said 200 with nothing in it" (PortalEmpty) — a captcha page looks
+exactly like a quiet market if you only count results.
 """
 from __future__ import annotations
 
@@ -40,6 +40,8 @@ DEFAULTS = {
     "enabled": False,
     "kind": "html",
     "url": "",
+    "url_candidates": [],
+    "discover_from": "",
     "page_url": "",
     "pages": 1,
     "card": "",
@@ -63,7 +65,13 @@ BASE_HEADERS = {
 }
 
 SIGNAL = re.compile(r"(€|EUR|m²|Zimmer|Zi\.)", re.I)
+SEARCH_HINTS = re.compile(
+    r"(immobil|wohnung|miet|suche|angebot|objekt|apartment|freie)", re.I)
+API_HINTS = re.compile(
+    r"""["'](https?://[^"'\\ <>]*(?:/api/|/rest/|/graphql|\.json)[^"'\\ <>]*)["']""",
+    re.I)
 MAX_BODY = 4000
+REQUEST_TIMEOUT = 15
 
 
 class PortalError(RuntimeError):
@@ -73,6 +81,39 @@ class PortalError(RuntimeError):
 class PortalEmpty(RuntimeError):
     """200 OK and a parsable page, but zero listings. Usually anti-bot or a
     silently changed layout — a warning, never 'no flats on the market'."""
+
+
+class Deadline:
+    """Hard wall-clock budget. Every network loop asks it how long it may wait,
+    so a single slow portal can't push the job past the cron interval."""
+
+    def __init__(self, seconds: float):
+        import time
+        self._end = time.monotonic() + seconds
+
+    def left(self) -> float:
+        import time
+        return self._end - time.monotonic()
+
+    def expired(self) -> bool:
+        return self.left() <= 0.5
+
+    def timeout(self, cap: float) -> float:
+        return max(1.0, min(cap, self.left()))
+
+
+class NullDeadline:
+    def left(self) -> float:
+        return 1e9
+
+    def expired(self) -> bool:
+        return False
+
+    def timeout(self, cap: float) -> float:
+        return cap
+
+
+NULL_DL = NullDeadline()
 
 
 # ---------------------------------------------------------------- config
@@ -110,14 +151,14 @@ def enabled_names() -> list[str]:
 
 
 def toggle_intent(name: str, flag: bool) -> bool:
-    """Validate a toggle request. The write happens later, in apply_toggles,
+    """Validate a toggle request. The write happens later in apply_toggles,
     so a command handler never races the workflow's commit."""
     return name in load()
 
 
 def apply_toggles(state: dict) -> list[str]:
     """Apply pending /portal intents to portals.json under an exclusive lock.
-    Returns names changed. Only this function writes portals.json."""
+    Only this function writes portals.json."""
     intents = state.get("portal_toggles") or {}
     if not intents:
         return []
@@ -452,21 +493,36 @@ def _decode_json(text: str, where: str):
         raise PortalError(f"{where}: not JSON ({exc}); starts with {head!r}") from exc
 
 
-async def fetch(http, name: str, p: dict | None = None) -> list[dict]:
-    """Fetch one portal. Raises PortalError / PortalEmpty / httpx.HTTPError —
-    never anything else. Callers isolate per portal."""
-    p = p or get(name)
-    if not p.get("url"):
-        raise PortalError(f"{name}: no url in portals.json")
+def _candidates(p: dict, cached_url: str | None = None) -> list[str]:
+    """Working URL first (learned last run), then declared fallbacks, then the
+    canonical one. Order is the point: a stale cache costs one request."""
+    out: list[str] = []
+    for u in [cached_url, *(p.get("url_candidates") or []), p.get("url")]:
+        if u and str(u) not in out:
+            out.append(str(u))
+    return out
+
+
+async def _fetch_one(http, name: str, base_url: str, p: dict,
+                     dl=NULL_DL) -> list[dict]:
+    """One candidate URL. Page 1 is base_url; pages 2..N come from page_url."""
     headers = dict(BASE_HEADERS)
     headers.update(p.get("headers") or {})
     pages = max(1, int(p.get("pages") or 1))
     out: list[dict] = []
     for page in range(1, pages + 1):
-        tpl = p.get("page_url") or p["url"]
-        url = p["url"] if page == 1 else str(tpl).format(page=page)
+        if dl.expired():
+            raise PortalError(f"{name}: deadline hit before page {page}")
+        if page == 1:
+            url = base_url
+        else:
+            tpl = p.get("page_url") or ""
+            if not tpl:
+                break
+            url = str(tpl).format(page=page)
         try:
-            r = await http.get(url, headers=headers, timeout=30,
+            r = await http.get(url, headers=headers,
+                               timeout=dl.timeout(REQUEST_TIMEOUT),
                                follow_redirects=True)
         except httpx.HTTPError as exc:
             raise httpx.HTTPError(f"{name}: {type(exc).__name__} on {url}") from exc
@@ -490,59 +546,120 @@ async def fetch(http, name: str, p: dict | None = None) -> list[dict]:
         seen.add(ad["key"])
         uniq.append(ad)
     if not uniq:
-        raise PortalEmpty(f"{name}: 200 OK, zero listings (layout change or anti-bot)")
+        raise PortalEmpty(f"{name}: 200 OK, zero listings ({base_url})")
     return uniq
+
+
+async def fetch(http, name: str, p: dict | None = None,
+                cached_url: str | None = None,
+                dl=NULL_DL) -> tuple[list[dict], str]:
+    """Try candidates in order until one yields listings. Returns (ads, used_url)
+    so the caller can cache the winner. Raises PortalEmpty only when at least one
+    candidate answered 200-but-empty; otherwise PortalError."""
+    p = p or get(name)
+    cands = _candidates(p, cached_url)
+    if not cands:
+        raise PortalError(f"{name}: no url in portals.json")
+    errors: list[str] = []
+    empty_hit = False
+    for base_url in cands:
+        if dl.expired():
+            errors.append("deadline hit")
+            break
+        try:
+            ads = await _fetch_one(http, name, base_url, p, dl)
+        except PortalEmpty as exc:
+            empty_hit = True
+            errors.append(str(exc))
+            log.info("%s: candidate empty, trying next: %s", name, base_url)
+            continue
+        except httpx.HTTPError as exc:
+            errors.append(f"{base_url}: {type(exc).__name__}")
+            continue
+        except PortalError as exc:
+            errors.append(str(exc))
+            continue
+        return ads, base_url
+    detail = " | ".join(errors[:4])
+    if empty_hit:
+        raise PortalEmpty(f"{name}: {len(cands)} candidates, all empty: {detail}")
+    raise PortalError(f"{name}: {len(cands)} candidates failed: {detail}")
 
 
 # ---------------------------------------------------------------- probe
 
+async def _quick_count(http, url: str, p: dict, dl=NULL_DL) -> str:
+    try:
+        r = await http.get(url, headers=BASE_HEADERS, timeout=dl.timeout(REQUEST_TIMEOUT),
+                           follow_redirects=True)
+    except httpx.HTTPError as exc:
+        return f"NET {type(exc).__name__}"
+    if r.status_code != 200:
+        return f"HTTP {r.status_code}"
+    if (p.get("kind") or "html") == "html":
+        soup = BeautifulSoup(r.text, "html.parser")
+        return f"200 · карточек {len(_extract_cards(soup, p))}"
+    data = json.loads(r.text) if p.get("kind") == "json" else _next_data(r.text)
+    if data is None:
+        return "200 · нет __NEXT_DATA__"
+    items = _walk(data, p.get("items") or "")
+    return f"200 · items {len(items) if isinstance(items, list) else '?'}"
+
+
 async def probe(name: str, show: int = 2):
     p = get(name)
-    print(f"=== {name} :: {p.get('url') or '(нет url)'}  kind={p.get('kind')}")
-    if not p.get("url"):
+    print(f"=== {name} :: kind={p.get('kind')}")
+    if not _candidates(p):
+        print("  нет ни url, ни url_candidates")
         return
     headers = dict(BASE_HEADERS)
     headers.update(p.get("headers") or {})
-    async with httpx.AsyncClient(follow_redirects=True, timeout=30) as http:
-        try:
-            r = await http.get(p["url"], headers=headers, follow_redirects=True)
-        except httpx.HTTPError as exc:
-            print(f"HTTPError: {type(exc).__name__}: {exc}")
+    async with httpx.AsyncClient(follow_redirects=True, timeout=REQUEST_TIMEOUT) as http:
+        r = None
+        for cand in _candidates(p):
+            try:
+                r = await http.get(cand, headers=headers, follow_redirects=True)
+            except httpx.HTTPError as exc:
+                print(f"  {cand} -> HTTPError {type(exc).__name__}")
+                continue
+            print(f"  {cand} -> HTTP {r.status_code} final={r.url}")
+            if r.status_code == 200:
+                break
+        if r is None or r.status_code != 200:
+            print("  ни один кандидат не отдал 200")
             return
-    print(f"HTTP {r.status_code}  {len(r.text)} байт  final={r.url}")
-    if r.status_code != 200:
-        return
+    print(f"  {len(r.text)} байт")
     if (p.get("kind") or "html") != "html":
         if p.get("kind") == "json":
             try:
                 data = json.loads(r.text)
             except json.JSONDecodeError as exc:
-                print(f"не JSON: {exc}; начало: {r.text[:200]!r}")
+                print(f"  не JSON: {exc}; начало: {r.text[:200]!r}")
                 return
         else:
             data = _next_data(r.text)
         if data is None:
-            print("__NEXT_DATA__ не найден — страница рисуется в браузере")
+            print("  __NEXT_DATA__ не найден — страница рисуется в браузере")
             return
         items = _walk(data, p.get("items") or "")
-        print(f"items: {len(items) if isinstance(items, list) else 'не список'}")
+        print(f"  items: {len(items) if isinstance(items, list) else 'не список'}")
         if isinstance(items, list) and items:
             print(json.dumps(items[0], ensure_ascii=False)[:800])
-            print("district_fields ->", _json_district(items[0], p))
-            print("url ->", _json_url(items[0], p))
+            print("  district_fields ->", _json_district(items[0], p))
+            print("  url ->", _json_url(items[0], p))
         return
     soup = BeautifulSoup(r.text, "html.parser")
     pairs = _extract_cards(soup, p)
-    print(f"карточек найдено: {len(pairs)}")
+    print(f"  карточек найдено: {len(pairs)}")
     for _, href in pairs[:20]:
-        print("  " + href[:140])
+        print("    " + href[:140])
     for card, href in pairs[:show]:
-        print(f"--- {href}")
-        print(card.get_text(" ", strip=True)[:400])
+        print(f"  --- {href}")
+        print("  " + card.get_text(" ", strip=True)[:400])
     if not pairs:
-        print("совпадений нет. первые ссылки со страницы:")
+        print("  совпадений нет. первые ссылки со страницы:")
         for a in soup.select("a[href]")[:40]:
-            print("  " + str(a.get("href"))[:140])
+            print("    " + str(a.get("href"))[:140])
 
 
 async def probe_all():
@@ -552,3 +669,64 @@ async def probe_all():
         except Exception as exc:
             print(f"=== {name} :: ERROR {exc}")
         print()
+
+
+async def discover(name: str, check: int = 10):
+    """Find the real search URL: scan the homepage for search-ish links, then
+    report HTTP status and card count for each. This is how a 404 gets fixed
+    without guessing — the page tells you its own addresses."""
+    p = get(name)
+    seeds = [u for u in [p.get("discover_from"), p.get("url")] if u]
+    if not seeds:
+        print(f"=== {name} :: нет discover_from и нет url")
+        return
+    async with httpx.AsyncClient(follow_redirects=True, timeout=REQUEST_TIMEOUT) as http:
+        for seed in seeds:
+            print(f"=== {name} :: seed {seed}")
+            try:
+                r = await http.get(seed, headers=BASE_HEADERS)
+            except httpx.HTTPError as exc:
+                print(f"  HTTPError {type(exc).__name__}: {exc}")
+                continue
+            print(f"  HTTP {r.status_code}  final={r.url}  {len(r.text)} байт")
+            if r.status_code != 200:
+                print("  главная не отдаёт 200 — сайт лежит или раннер заблокирован")
+                continue
+            soup = BeautifulSoup(r.text, "html.parser")
+            host = str(r.url).split("/")[2]
+            seen, cands = set(), []
+            for a in soup.select("a[href]"):
+                href = a.get("href") or ""
+                txt = a.get_text(" ", strip=True)[:50]
+                if not (SEARCH_HINTS.search(href) or SEARCH_HINTS.search(txt)):
+                    continue
+                url = urljoin(str(r.url), href)
+                if not url.startswith("http") or url in seen:
+                    continue
+                if host not in url:
+                    continue
+                seen.add(url)
+                cands.append((url, txt))
+            print(f"  кандидатов на главной: {len(cands)}")
+            for url, txt in cands[:30]:
+                print(f"    {url}    {txt}")
+            print(f"  --- проверяю первые {min(check, len(cands))} на карточки")
+            for url, _ in cands[:check]:
+                print(f"    {await _quick_count(http, url, p):28}  {url}")
+                await asyncio.sleep(0.4)
+            apis = sorted(set(API_HINTS.findall(r.text)))[:15]
+            if apis:
+                print(f"  --- API-похожие URL в исходнике: {len(apis)}")
+                for u in apis:
+                    print(f"    {u}")
+            if _next_data(r.text) is not None:
+                print("  есть __NEXT_DATA__ — портал можно вести как kind=next")
+            print()
+
+
+async def discover_all():
+    for name in names():
+        try:
+            await discover(name)
+        except Exception as exc:
+            print(f"=== {name} :: ERROR {exc}\n")
