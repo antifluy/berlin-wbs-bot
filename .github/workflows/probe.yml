@@ -1,0 +1,27 @@
+name: probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      portal:
+        description: "имя портала (пусто = все)"
+        required: false
+        default: ""
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: probe
+        run: |
+          if [ -n "${{ inputs.portal }}" ]; then
+            python flatbot.py --probe "${{ inputs.portal }}"
+          else
+            python flatbot.py --probe-all
+          fi
