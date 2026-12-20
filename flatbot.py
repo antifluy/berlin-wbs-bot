@@ -69,7 +69,7 @@ DEFAULTS = {
     "household_size": 1,
     "wbs_level": 100,
     "daily_summary_hour": 18,
-    "pages": {"inberlinwohnen": 2, "kleinanzeigen": 2, "wggesucht": 1},
+    "pages": {"inberlinwohnen": 2, "kleinanzeigen": 3, "wggesucht": 1},
     "sources": {"inberlinwohnen": True, "kleinanzeigen": True,
                 "wggesucht": False, "immoscout": False,
                 "immowelt": True, "ohne_makler": True},
@@ -446,14 +446,21 @@ def _district(text: str) -> str | None:
     return None
 
 
+_KA_SWAP_RE = re.compile(
+    r"\btauschwohnung\w*|\bwohnungss?wap\w*|\bwohnungstausch\w*"
+    r"|\btauschangebot\w*|\btausch\b|\btausche\b|\bzum\s+tausch\b"
+    r"|\bwohnung\s+zu\s+tauschen\b",
+    re.I,
+)
+_KA_NO_SWAP_RE = re.compile(
+    r"\bkein(?:en)?\s+tausch\w*|\bnicht\s+zum\s+tausch\b|\btausch\s+nicht\b",
+    re.I,
+)
 _KA_SHORT_TERM_RE = re.compile(
     r"\bzwischenmiete\w*|\bzwischenvermietung\w*|\buntermiete\w*|\buntervermietung\w*"
     r"|\bkurzzeit\w*|\bkurzfristig\w*|\bferienwohnung\w*|\bferienapartment\w*"
     r"|\bmonteurzimmer\b|\bmonteurwohnung\w*|\bairbnb\b|\bbefristet\w*"
     r"|\btemporar\w*|\bprobe-?wohnen\b"
-    r"|\btauschwohnung\w*|\bwohnungss?wap\w*|\bwohnungstausch\w*"
-    r"|\btauschangebot\w*|\btausch\b|\btausche\b|\bzum\s+tausch\b"
-    r"|\bwohnung\s+zu\s+tauschen\b"
     r"|\bfur\s+(?:max\.?|maximal|ca\.?|circa)?\s*\d+\s*(?:monate|monaten|wochen)\b"
     r"|\b\d{1,2}\.\d{1,2}\.\s*(?:-|–|—|bis)\s*\d{1,2}\.\d{1,2}\."
     r"|\b(?:januar|februar|marz|april|mai|juni|juli|august|september|oktober|november|dezember)"
@@ -483,31 +490,93 @@ _KA_JC_REJECT_RE = re.compile(
 )
 
 
-def _ka_eligible(ad: Ad) -> bool:
-    """Kleinanzeigen: only long-term, unfurnished/empty flats that Jobcenter
-    can rent; drop short-term, swap, sublet, furnished and anti-Jobcenter ads."""
+def _ka_reject_reason(ad: Ad) -> str:
+    """Reason why a Kleinanzeigen ad is not a long-term empty flat for
+    Jobcenter, or '' when it fits."""
     raw = " ".join(filter(None, [ad.title, ad.body, ad.district]))
     raw = raw.replace("–", "-").replace("—", "-")
     hay = _fold(raw)
     if not hay:
-        return True
-    if _KA_SHORT_TERM_RE.search(hay) or _KA_JC_REJECT_RE.search(hay):
-        return False
+        return ""
+    if _KA_SWAP_RE.search(_KA_NO_SWAP_RE.sub(" ", hay)):
+        return "swap"
+    if _KA_SHORT_TERM_RE.search(hay):
+        return "short_term"
+    if _KA_JC_REJECT_RE.search(hay):
+        return "jobcenter"
     if is_wg(ad):
-        return False
+        return "wg"
     clean = _KA_UNFURNISHED_RE.sub(" ", hay)
-    return not _KA_FURNISHED_RE.search(clean)
+    if _KA_FURNISHED_RE.search(clean):
+        return "furnished"
+    return ""
 
 
-async def kleinanzeigen(http, cfg, dl) -> list[Ad]:
-    pages = int((cfg.get("pages") or {}).get("kleinanzeigen", 2))
+def _ka_eligible(ad: Ad) -> bool:
+    """Kleinanzeigen: only long-term, unfurnished/empty flats that Jobcenter
+    can rent; drop short-term, swap, sublet, furnished and anti-Jobcenter ads."""
+    return not _ka_reject_reason(ad)
+
+
+KA_EXTRA_QUERIES = ("unmobliert", "nachmieter")
+
+
+def _ka_search_url(page: int, keyword: str = "") -> str:
+    base = f"{KA_BASE}/s-wohnung-mieten/berlin"
+    if keyword:
+        base += f"/{keyword}"
+        tail = "k0c203l3331"
+    else:
+        tail = "c203l3331"
+    if page > 1:
+        return f"{base}/seite:{page}/{tail}"
+    return f"{base}/{tail}"
+
+
+async def _ka_fetch_detail(http, ad: Ad, dl) -> str | None:
+    """Full description text of one Kleinanzeigen ad (the listing card is
+    often truncated)."""
+    if dl.expired() or dl.left() < 10:
+        return None
+    try:
+        r = await http.get(ad.url, headers=BASE_HEADERS,
+                           timeout=dl.timeout(12), follow_redirects=True)
+        if r.status_code == 200:
+            soup = BeautifulSoup(r.text, "html.parser")
+            el = soup.select_one("#viewad-description-text")
+            if el is not None:
+                txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True))
+                if txt:
+                    return txt[:4000]
+    except Exception as exc:
+        log.info("ka detail failed %s: %s", ad.url, str(exc)[:80])
+    finally:
+        await asyncio.sleep(0.35 + random.random() * 0.35)
+    return None
+
+
+async def kleinanzeigen(http, cfg, dl, st: dict | None = None) -> list[Ad]:
+    pages = int((cfg.get("pages") or {}).get("kleinanzeigen", 3))
+    now = int(time.time())
+    cache = (st.setdefault("ka_detail_cache", {}) if st is not None else {})
+    for k, v in list(cache.items()):
+        if not isinstance(v, dict) or now - int(v.get("ts") or 0) > 7 * 86400:
+            cache.pop(k, None)
+    ka_stats = {"ts": now, "cards": 0, "kept": 0, "rejected": 0,
+                "short_term": 0, "swap": 0, "furnished": 0, "wg": 0,
+                "jobcenter": 0, "detail_checked": 0, "detail_rejected": 0,
+                "detail_cached": 0}
+    if st is not None:
+        st["ka_filter_stats"] = ka_stats
+    specs = [(page, "") for page in range(1, pages + 1)]
+    specs += [(1, kw) for kw in KA_EXTRA_QUERIES]
     out: list[Ad] = []
-    for page in range(1, pages + 1):
+    seen_ids: set[str] = set()
+    for page, keyword in specs:
         if dl.expired():
             log.warning("kleinanzeigen: deadline hit")
             break
-        url = (f"{KA_BASE}/s-wohnung-mieten/berlin/c203l3331" if page == 1
-               else f"{KA_BASE}/s-wohnung-mieten/berlin/seite:{page}/c203l3331")
+        url = _ka_search_url(page, keyword)
         r = await http.get(url, headers=BASE_HEADERS, timeout=dl.timeout(REQUEST_TIMEOUT),
                            follow_redirects=True)
         if r.status_code != 200:
@@ -518,8 +587,9 @@ async def kleinanzeigen(http, cfg, dl) -> list[Ad]:
             a = art.select_one("a[href*='/s-anzeige/']") or art.select_one("h2 a")
             href = (art.get("data-href") or (a.get("href") if a is not None else "")
                     or "").strip()
-            if not adid or not href:
+            if not adid or not href or adid in seen_ids:
                 continue
+            seen_ids.add(adid)
             title_el = (a or art.select_one("h2 a")
                         or art.select_one(".aditem-main--middle--description"))
             loc_el = art.select_one(".aditem-main--top--left")
@@ -543,10 +613,64 @@ async def kleinanzeigen(http, cfg, dl) -> list[Ad]:
                 street=portals.extract_street(f"{title} {body[:1500]}"),
                 developer=SOURCE_NAMES["kleinanzeigen"],
             )
-            if not _ka_eligible(ad):
+            ka_stats["cards"] += 1
+            reason = _ka_reject_reason(ad)
+            if reason:
+                ka_stats["rejected"] += 1
+                ka_stats[reason] += 1
                 continue
+            cached = cache.get(ad.key)
+            if isinstance(cached, dict) and now - int(cached.get("ts") or 0) <= 7 * 86400:
+                ka_stats["detail_cached"] += 1
+                if not cached.get("ok"):
+                    ka_stats["rejected"] += 1
+                    rsn = str(cached.get("reason") or "short_term")
+                    if rsn in ka_stats:
+                        ka_stats[rsn] += 1
+                    continue
+                ad.wbs_label = str(cached.get("label") or "")
+                ad.wbs_special = bool(cached.get("special"))
+                if cached.get("wbs"):
+                    ad.wbs = str(cached.get("wbs"))
+                out.append(ad)
+                ka_stats["kept"] += 1
+                continue
+            detail = await _ka_fetch_detail(http, ad, dl)
+            if detail:
+                ka_stats["detail_checked"] += 1
+                ad.body = (detail + " " + ad.body)[:4000]
+                label, special = parse_wbs_detail(detail)
+                ad.wbs_label = ad.wbs_label or label
+                ad.wbs_special = bool(ad.wbs_special or special)
+                reason = _ka_reject_reason(ad)
+                if reason:
+                    ka_stats["detail_rejected"] += 1
+                    ka_stats["rejected"] += 1
+                    ka_stats[reason] += 1
+                    cache[ad.key] = {"ts": now, "ok": False, "reason": reason,
+                                     "label": ad.wbs_label,
+                                     "special": bool(ad.wbs_special)}
+                    continue
+                low = f"{ad.title} {detail}".lower()
+                if re.search(r"wbs[^.|]{0,25}(nicht erforderlich|nicht nötig|\bnein\b)", low):
+                    ad.wbs = "none"
+                elif re.search(r"\bwbs\b", low):
+                    ad.wbs = "required"
+                if st is not None:
+                    st.setdefault("wbs_cache", {})[ad.url] = {
+                        "label": ad.wbs_label, "special": bool(ad.wbs_special)}
+                cache[ad.key] = {"ts": now, "ok": True, "reason": "",
+                                 "label": ad.wbs_label,
+                                 "special": bool(ad.wbs_special),
+                                 "wbs": ad.wbs}
             out.append(ad)
+            ka_stats["kept"] += 1
         await asyncio.sleep(1.0 + random.random())
+    if len(cache) > 1500:
+        newest = sorted(cache.items(), key=lambda kv: int((kv[1] or {}).get("ts") or 0),
+                        reverse=True)[:1500]
+        cache.clear()
+        cache.update(dict(newest))
     return out
 
 
@@ -986,16 +1110,28 @@ def parse_wbs_detail(txt: str) -> tuple[str, bool]:
     return label, special
 
 
-def wbs_fit(ad: Ad) -> tuple[bool, str]:
+def _wbs_required_level(label: str) -> int | None:
+    m = re.search(r"\bWBS\s*(\d{3})\b", label or "", re.I)
+    return int(m.group(1)) if m else None
+
+
+def wbs_fit(ad: Ad, level: int = 100) -> tuple[bool, str]:
     state = (ad.wbs or "").strip().lower()
     label = (ad.wbs_label or "").strip()
+    try:
+        level = int(level)
+    except (TypeError, ValueError):
+        level = 100
     if ad.wbs_special:
         return False, "особые требования (возраст / особый жилой спрос) — не подходит"
     if state == "none" and not label:
         return True, "не нужен"
     if state in ("required", "erforderlich", "ja") or label:
         tail = f" ({label})" if label else ""
-        return True, f"нужен{tail} — твой WBS 100 подходит"
+        need = _wbs_required_level(label)
+        if need is not None and need > level:
+            return False, f"нужен{tail} — твой WBS {level} не подходит"
+        return True, f"нужен{tail} — твой WBS {level} подходит"
     if state == "unknown":
         return True, "неизвестно (уточнить у застройщика)"
     return True, "не указан"
@@ -1055,62 +1191,68 @@ def _fold(s: str) -> str:
     return re.sub(r"\s+", " ", s).lower()
 
 
-def matches(ad: Ad, f: dict, cfg: dict | None = None, pre: bool = False) -> bool:
+def _match_reject_reason(ad: Ad, f: dict, cfg: dict | None = None,
+                         pre: bool = False) -> str:
+    """Why the ad does not pass these filters; '' when it passes."""
     price = ad.price
     if price is not None:
         if f.get("max_rent_warm") and price > f["max_rent_warm"]:
-            return False
+            return "price"
         if f.get("min_rent_warm") and price < f["min_rent_warm"]:
-            return False
+            return "price"
     elif f.get("require_price"):
-        return False
+        return "price"
 
     if ad.size is not None:
         if f.get("min_size_m2") and ad.size < f["min_size_m2"]:
-            return False
+            return "size"
         if f.get("max_size_m2") and ad.size > f["max_size_m2"]:
-            return False
+            return "size"
 
     if ad.rooms is not None:
         if f.get("min_rooms") and ad.rooms < f["min_rooms"]:
-            return False
+            return "rooms"
         if f.get("max_rooms") and ad.rooms > f["max_rooms"]:
-            return False
+            return "rooms"
 
     if f.get("exclude_wg", True) and is_wg(ad):
-        return False
+        return "wg"
 
     hay = _fold(" ".join(filter(None, [ad.title, ad.body, ad.district])))
 
     for kw in f.get("exclude_keywords") or []:
         if _fold(kw) and _fold(kw) in hay:
-            return False
+            return "keyword"
 
     req = [k for k in (f.get("require_keywords") or []) if k.strip()]
     if req and not any(_fold(k) in hay for k in req):
-        return False
+        return "keyword"
 
     districts = [d for d in (f.get("districts") or []) if d.strip()]
     if districts:
         loc = _fold(" ".join(filter(None, [ad.district, ad.body])))
         if not any(_fold(d) in loc for d in districts):
-            return False
+            return "district"
 
     if pre:
-        return True
+        return ""
     max_walk = int(f.get("max_walk_min_to_metro") or 0)
     if max_walk and ad.metro_min is not None and ad.metro_min > max_walk:
-        return False
+        return "metro"
     if f.get("wbs_ok_only", True):
-        ok, _ = wbs_fit(ad)
+        ok, _ = wbs_fit(ad, int((cfg or {}).get("wbs_level") or 100))
         if not ok:
-            return False
+            return "wbs"
     min_ch = str(f.get("min_jobcenter_chance") or "").strip().lower()
     if min_ch and min_ch != "any":
         level, _ = jobcenter_chance(ad, cfg or {})
         if CHANCE_RANK.get(level, 0) < CHANCE_RANK.get(min_ch, 2):
-            return False
-    return True
+            return "jobcenter"
+    return ""
+
+
+def matches(ad: Ad, f: dict, cfg: dict | None = None, pre: bool = False) -> bool:
+    return not _match_reject_reason(ad, f, cfg, pre=pre)
 
 
 def near_miss(ad: Ad, f: dict, cfg: dict, pct: int) -> str:
@@ -1240,7 +1382,7 @@ def render(ad: Ad, index: int | None = None, cfg: dict | None = None) -> str:
         if st_name:
             metro += f" ({html.escape(st_name)})"
         lines.append(metro)
-    _, wbs_text = wbs_fit(ad)
+    _, wbs_text = wbs_fit(ad, int((cfg or {}).get("wbs_level") or 100))
     lines.append(f"📄 WBS: {html.escape(wbs_text)}")
     level, note = jobcenter_chance(ad, cfg or {})
     jc_line = f"🏛 Jobcenter: шанс {CHANCE_LABELS.get(level, level)}"
@@ -1674,15 +1816,21 @@ def _canon_url(url: str) -> str:
 
 
 def _fp_key(ad: Ad) -> str:
-    """Fingerprint to catch the same flat published on inberlinwohnen and on a
-    landlord site with a different URL."""
+    """Fingerprint to catch the same flat published on different sites with a
+    different URL. Does not depend on the source name, so a flat on
+    Kleinanzeigen, Immowelt and Ohne-Makler is stored only once."""
     if ad.size is None or ad.price is None or not ad.street:
         return ""
-    dev = re.sub(r"[^a-z0-9]", "", _fold(ad.developer or ""))
-    street = re.sub(r"[^a-z0-9]", "", _fold(ad.street or ""))
-    if not dev or not street:
+    raw = (ad.street or "").lower().replace("ß", "ss")
+    raw = re.sub(r"[^a-z0-9 ]", " ", _fold(raw))
+    parts = []
+    for tok in raw.split():
+        parts.append(re.sub(r"str(?:asse)?$", "str", tok))
+    street = "".join(parts)
+    if not street:
         return ""
-    return f"fp:{dev}:{street}:{round(float(ad.size), 1)}:{int(ad.price)}"
+    rooms = round(float(ad.rooms), 1) if ad.rooms else 0
+    return f"fp:{street}:{round(float(ad.size), 1)}:{rooms}:{int(ad.price)}"
 
 
 PER_USER_KEYS = {
@@ -1867,6 +2015,14 @@ def _bump_day(st: dict, key: str, n: int = 1) -> None:
         ds.pop(old, None)
 
 
+def _bump_filter_stat(st: dict, reason: str) -> None:
+    if not reason:
+        return
+    fs = st.setdefault("filter_stats", {})
+    counts = fs.setdefault("counts", {})
+    counts[reason] = int(counts.get(reason) or 0) + 1
+
+
 def _fmt_age(sec: int) -> str:
     sec = max(0, int(sec))
     if sec < 60:
@@ -2016,18 +2172,23 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
             continue
         if not (_recipients(st, cfg, ad, pre=True)
                 or _near_recipients(st, cfg, ad, pre=True)):
+            rsn = _match_reject_reason(ad, cfg.get("filters") or {}, cfg, pre=True)
+            _bump_filter_stat(st, rsn)
             continue
         dup_keys = ["u:" + _canon_url(ad.url)]
         fp = _fp_key(ad)
         if fp:
             dup_keys.append(fp)
         if any(k in st["seen"] for k in dup_keys):
+            _bump_filter_stat(st, "duplicate")
             continue
         await _enrich_wbs(http, cfg, st, ad, dl, budget)
         await _enrich_geo(http, cfg, st, ad, dl, geo_budget)
         recs = _recipients(st, cfg, ad)
         nrecs = _near_recipients(st, cfg, ad)
         if not recs and not nrecs:
+            rsn = _match_reject_reason(ad, cfg.get("filters") or {}, cfg)
+            _bump_filter_stat(st, rsn)
             continue
         now = int(time.time())
         st["seen"][ad.key] = now
@@ -2096,6 +2257,7 @@ async def run_cycle(http, cfg, st, dl) -> int:
     scanned = 0
     prune_portal_state(st)
     prune_disabled_sources(st, cfg)
+    st["filter_stats"] = {"ts": int(time.time()), "counts": {}}
     stats = st.setdefault("portal_stats", {})
     geo_budget = [20 if first else 8]
 
@@ -2108,7 +2270,10 @@ async def run_cycle(http, cfg, st, dl) -> int:
         full_ibw = name == "inberlinwohnen" and not st.get("ibw_full_scan")
         src_cfg = dict(cfg, _ibw_full_scan=True) if full_ibw else cfg
         try:
-            ads = await fetcher(http, src_cfg, dl)
+            if name == "kleinanzeigen":
+                ads = await fetcher(http, src_cfg, dl, st=st)
+            else:
+                ads = await fetcher(http, src_cfg, dl)
         except Exception as exc:
             log.warning("%s failed: %s", name, exc)
             st.setdefault("source_stats", {})[name] = {
@@ -2272,8 +2437,9 @@ async def cmd_wbs(http, cfg, chat_id: int):
     lines.append(f"• климбонус (хороший дом): +{klima:.0f} €; с 07.2026 максимум 1,5× лимита")
     lines.append("Шанс: высокий — до лимита, средний — до лимита соцжилья, низкий — +5%.")
     lines.append("")
-    lines.append("Квартиры с «WBS нужен» подходят для WBS 100 (кроме особых требований:")
-    lines.append("особый жилой спрос, 60+, студенты, WG — бот их исключает).")
+    lines.append(f"Квартиры с «WBS нужен» подходят, если нужен WBS до {level}.")
+    lines.append(f"WBS выше {level} (140–220) бот отклоняет как неподходящие.")
+    lines.append("Особые требования (возраст, особый жилой спрос, студенты, WG) — тоже минус.")
     lines.append("Поменять: /set household_size 2")
     await send(http, cfg, chat_id, "<pre>" + html.escape("\n".join(lines)) + "</pre>")
 
@@ -3172,11 +3338,36 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
         pstats = st.get("portal_stats") or {}
         ok = sum(1 for n in enabled
                  if (pstats.get(n) or {}).get("status") == "ok")
+        ka = st.get("ka_filter_stats") or {}
+        ka_labels = (("short_term", "краткосрочные"), ("swap", "обмен"),
+                     ("furnished", "меблированные"), ("wg", "WG"),
+                     ("jobcenter", "запрет Jobcenter"))
+        ka_rej = [f"{label} {int(ka.get(k) or 0)}"
+                  for k, label in ka_labels if int(ka.get(k) or 0)]
+        ka_txt = (f"Kleinanzeigen: карточек {int(ka.get('cards') or 0)}, "
+                  f"прошло {int(ka.get('kept') or 0)}, "
+                  f"отсеяно {int(ka.get('rejected') or 0)}")
+        if ka_rej:
+            ka_txt += "\n  " + ", ".join(ka_rej)
+        if int(ka.get("detail_checked") or 0):
+            ka_txt += f"\n  описаний проверено: {int(ka['detail_checked'])}"
+        fs = st.get("filter_stats") or {}
+        counts = fs.get("counts") or {}
+        flt_labels = (("price", "цена"), ("size", "площадь"),
+                      ("rooms", "комнаты"), ("wg", "WG"),
+                      ("keyword", "стоп-слова"), ("district", "район"),
+                      ("metro", "метро"), ("wbs", "WBS"),
+                      ("jobcenter", "шанс Jobcenter"), ("duplicate", "дубли"))
+        flt_rej = [f"{label} {int(counts.get(k) or 0)}"
+                   for k, label in flt_labels if int(counts.get(k) or 0)]
+        flt_txt = "Фильтры (последний цикл): " + (
+            ", ".join(flt_rej) if flt_rej else "отсева не было")
         await send(http, cfg, chat_id,
                    f"в базе: {_real_seen_count(st)} объявлений\n"
                    f"подписчиков: {len(st['subs'])}\n"
                    f"площадок вкл: {len(enabled)}, ok: {ok}\n"
-                   f"последний прогон: {when}")
+                   f"последний прогон: {when}\n\n"
+                   f"{ka_txt}\n{flt_txt}")
     elif cmd == "/set":
         await cmd_set(http, ucfg, chat_id, rest, st)
     else:
