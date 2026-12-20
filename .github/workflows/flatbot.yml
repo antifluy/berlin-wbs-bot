@@ -21,11 +21,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: doctor
-        run: |
-          echo "event=$GITHUB_EVENT_NAME ref=$GITHUB_REF_NAME default=${{ github.event.repository.default_branch }} fork=${{ github.event.repository.fork }}"
-          git log -1 --format='%h %ad %s' --date=iso
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
