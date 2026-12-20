@@ -38,7 +38,7 @@ STATE_PATH = ROOT / "state.json"
 log = logging.getLogger("flatbot")
 
 MAX_PUSH_PER_RUN = 25
-RUN_BUDGET_SEC = 300
+RUN_BUDGET_SEC = 420
 STATE_KEEP_DAYS = 45
 MAX_SEEN = 20000
 REQUEST_TIMEOUT = 15
