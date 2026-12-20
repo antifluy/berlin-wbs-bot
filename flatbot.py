@@ -52,7 +52,7 @@ DEFAULTS = {
     "sources": {"kleinanzeigen": True, "wggesucht": True, "immoscout": False},
     "filters": {
         "min_rent_warm": 0,
-        "max_rent_warm": 1300,
+        "max_rent_warm": 700,
         "min_rooms": 1.0,
         "max_rooms": 3.0,
         "min_size_m2": 35,
