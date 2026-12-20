@@ -152,7 +152,7 @@ HELP = (
     "/status — что делает бот и статус всех источников\n"
     "/menu — кнопки: мой поиск и критерии\n"
     "⚙️ Фильтры внизу экрана — меню: цена, площадь, комнаты, районы, метро, WBS\n"
-    "/set filters.priority_districts Mitte,Friedrichshain — приоритетные районы\n"
+    "⭐ Приоритетные районы — кнопки с названиями в «⚙️ Фильтры → ⭐ Приоритетные районы»\n"
     "/set filters.max_walk_min_to_metro 10 — отсев дальше N минут пешком до метро\n"
     "/set filters.priority_districts Mitte,Pankow — приоритетные районы (⭐ и быстрый пинг)\n"
     "/set filters.near_limit_pct 10 — «почти подходит»: до +10% к цене (0 = выкл)\n"
@@ -261,6 +261,7 @@ def load_state() -> dict:
     st.setdefault("day_stats", {})
     st.setdefault("daily_summary_day", "")
     st.setdefault("last_run", 0)
+    st.setdefault("next_cycle_at", 0)
     if not isinstance(st["seen"], dict):
         st["seen"] = {}
     if not isinstance(st["listings"], dict):
@@ -2253,8 +2254,19 @@ async def cmd_status(http, cfg, chat_id: int, st: dict):
     ago = _fmt_age(now - last) + " назад" if last else "—"
     active = _user_catalog(st, cfg, chat_id)
     my_hidden = len(user_hidden(st, chat_id)) + len(st.get("hidden") or {})
+    nxt = int(st.get("next_cycle_at") or 0)
+    if nxt and nxt > now:
+        eta = _fmt_age(nxt - now)
+        local = datetime.fromtimestamp(nxt, BERLIN_TZ).strftime("%H:%M")
+        next_txt = f"через {eta} (в {local} по Берлину)"
+    elif last and now - last < 600:
+        next_txt = "скоро — идёт проверка или она только что закончилась"
+    else:
+        next_txt = "по расписанию (опрос раз в ~1–2 мин, с приоритетом — чаще)"
     lines = [
         f"Цикл: {when} ({ago})",
+        f"Следующий прогон: {next_txt}",
+        "Новые настройки работают со следующего прогона.",
         f"Берлин сейчас: {datetime.now(BERLIN_TZ).strftime('%d.%m %H:%M')}",
         f"Состояние: {'пауза' if user_paused(st, chat_id) else 'работает'}",
         f"Подписчиков: {len(st.get('subs') or [])} · под твои фильтры: {len(active)} · "
@@ -2486,11 +2498,13 @@ def _filter_lines(cfg: dict) -> list[str]:
     else:
         rooms = "любое количество"
     dists = [str(d) for d in (f.get("districts") or []) if str(d).strip()]
+    labels = {k: label for k, label in DISTRICTS_UI}
     if dists:
-        labels = {k: label for k, label in DISTRICTS_UI}
         dist_txt = ", ".join(labels.get(d, d) for d in dists)
     else:
         dist_txt = "весь Берлин"
+    prio = [str(d) for d in (f.get("priority_districts") or []) if str(d).strip()]
+    prio_txt = ", ".join(labels.get(d, d) for d in prio) if prio else ""
     walk = int(f.get("max_walk_min_to_metro") or 0)
     chance = str(f.get("min_jobcenter_chance") or "any").lower()
     chance_txt = dict(CHANCE_UI).get(chance, chance)
@@ -2514,6 +2528,8 @@ def _filter_lines(cfg: dict) -> list[str]:
         f"📐 Площадь: {size_txt}",
         f"🚪 Комнаты: {rooms}",
         f"🗺 Районы: {html.escape(dist_txt)}",
+        ("⭐ Приоритет: " + html.escape(prio_txt) + " (ищутся и другие районы)"
+         if prio else "⭐ Приоритет: не выбран (ищутся все районы)"),
         (f"🚇 До метро: до {walk} мин пешком" if walk
          else "🚇 До метро: без ограничения"),
         f"🏛 Шанс Jobcenter: {chance_txt}",
@@ -2533,9 +2549,6 @@ def _search_text(cfg: dict, st: dict, chat_id=None) -> str:
         f"Состояние: {'⏸ пауза' if paused else '▶️ идёт поиск'}",
         "",
     ] + _filter_lines(cfg)
-    prio = [str(d) for d in ((cfg.get("filters") or {}).get("priority_districts") or []) if str(d).strip()]
-    if prio:
-        lines.append("⭐ Приоритетные: " + html.escape(", ".join(prio)))
     lines.append("")
     lines.append("Нажми «⚙️ Изменить критерии», чтобы выбрать цену, площадь, комнаты, районы и метро.")
     return "\n".join(lines)
@@ -2546,7 +2559,7 @@ def _home_kb(st: dict, chat_id=None) -> dict:
     pause = "▶️ Возобновить поиск" if paused else "⏸ Поставить на паузу"
     return _kb([
         [_btn(pause, "f|pause")],
-        [_btn("⚙️ Изменить критерии", "f|filters")],
+        [_btn("⚙️ Изменить критерии", "f|filters"), _btn("⭐ Приоритетные районы", "f|prio")],
         [_btn("📋 Список квартир", "f|list"), _btn("📝 Письмо", "f|apply")],
         [_btn("📊 Статус", "f|status")],
     ])
@@ -2583,13 +2596,40 @@ def _remind_menu(cfg: dict):
     return text, _kb(rows)
 
 
+def _prio_menu(cfg: dict):
+    sel = [str(x) for x in ((cfg.get("filters") or {}).get("priority_districts") or [])
+           if str(x).strip()]
+    rows = []
+    for kw, label in DISTRICTS_UI:
+        act = kw in sel
+        rows.append([_btn(("✅ " if act else "▫️ ") + label, f"f|p|{kw}")])
+    if sel:
+        rows.append([_btn("🧹 Сбросить приоритет", "f|pclear")])
+    rows.append([_btn("🔙 Назад", "f|filters"), _btn("🏠 Мой поиск", "f|home")])
+    labels = {k: label for k, label in DISTRICTS_UI}
+    cur = ", ".join(labels.get(d, d) for d in sel) if sel else "не выбран"
+    text = ("⭐ <b>Приоритетные районы</b>\n"
+            "Нажми на район, чтобы отметить или снять. Можно выбрать несколько.\n\n"
+            "Что даёт приоритет:\n"
+            "• квартиры из этих районов приходят с меткой «⭐ Приоритетная квартира!»;\n"
+            "• они идут первыми и не теряются при лимите рассылки;\n"
+            "• бот проверяет площадки чаще — примерно раз в минуту.\n\n"
+            "Поиск идёт по всем районам: приоритет ничего не исключает.\n"
+            "Ограничить поиск конкретными районами можно в «🗺 Районы».\n"
+            f"Сейчас: {html.escape(cur)}.")
+    return text, _kb(rows)
+
+
 def _filters_menu(cfg: dict):
     text = ("⚙️ <b>Критерии поиска</b>\n\n" + "\n".join(_filter_lines(cfg))
-            + "\n\nВыбери раздел — значение сохраняется сразу.")
+            + "\n\nНовое значение сохраняется сразу и работает со следующего прогона "
+              "(обычно через 1–2 минуты; с приоритетом — примерно через минуту).\n"
+              "Выбери раздел:")
     kb = _kb([
         [_btn("💶 Цена", "f|price"), _btn("📐 Площадь", "f|size")],
         [_btn("🚪 Комнаты", "f|rooms"), _btn("🗺 Районы", "f|dist")],
         [_btn("🚇 До метро", "f|metro"), _btn("🏛 Jobcenter", "f|chance")],
+        [_btn("⭐ Приоритетные районы", "f|prio")],
         [_btn("🔎 Почти подходит", "f|near"), _btn("⏰ Напоминания", "f|remind")],
         [_btn("👤 Профиль (чел., WBS)", "f|profile")],
         [_btn("🏠 Мой поиск", "f|home")],
@@ -2663,10 +2703,14 @@ def _dist_menu(cfg: dict):
         act = kw in sel
         rows.append([_btn(("✅ " if act else "▫️ ") + label, f"f|d|{kw}")])
     rows.append([_btn("🌐 Весь Берлин (сбросить)", "f|distclear")])
+    rows.append([_btn("⭐ Приоритетные районы", "f|prio")])
     rows.append([_btn("🔙 Назад", "f|filters"), _btn("🏠 Мой поиск", "f|home")])
     text = ("🗺 <b>Районы Берлина</b>\n"
             "Нажми на район, чтобы выбрать или убрать. Можно выбрать несколько.\n"
-            "Пусто = весь Берлин.")
+            "Пусто = весь Берлин.\n\n"
+            "Этот выбор ограничивает поиск только выбранными районами.\n"
+            "Если хочешь искать везде, но выделять любимые районы — "
+            "нажми «⭐ Приоритетные районы».")
     return text, _kb(rows)
 
 
@@ -2734,6 +2778,7 @@ MENU_BUILDERS = {
     "sizemax": _smax_menu,
     "rooms": _rooms_menu,
     "dist": _dist_menu,
+    "prio": _prio_menu,
     "metro": _metro_menu,
     "chance": _chance_menu,
     "near": _near_menu,
@@ -2850,6 +2895,22 @@ async def _handle_filter_cb(http, cfg, st, cid: int, data: str, cb: dict):
     if action == "distclear":
         save_user_value(st, cid, ucfg, "filters.districts", [])
         text, kb = _dist_menu(ucfg)
+        await _show_menu(http, ucfg, cid, text, kb, mid)
+        return
+    if action == "p" and len(parts) >= 3:
+        kw = parts[2]
+        cur = [str(x) for x in (f.get("priority_districts") or []) if str(x).strip()]
+        if kw in cur:
+            cur.remove(kw)
+        else:
+            cur.append(kw)
+        save_user_value(st, cid, ucfg, "filters.priority_districts", cur)
+        text, kb = _prio_menu(ucfg)
+        await _show_menu(http, ucfg, cid, text, kb, mid)
+        return
+    if action == "pclear":
+        save_user_value(st, cid, ucfg, "filters.priority_districts", [])
+        text, kb = _prio_menu(ucfg)
         await _show_menu(http, ucfg, cid, text, kb, mid)
         return
     builder = MENU_BUILDERS.get(action)
@@ -3172,6 +3233,7 @@ async def loop_mode():
                 delay = (min(poll_interval, 60) if _has_priority_users(st, cfg)
                          else poll_interval)
                 next_cycle = time.time() + delay
+                st["next_cycle_at"] = int(next_cycle)
                 try:
                     await maybe_send_daily(http, cfg, st)
                 except Exception:
@@ -3186,6 +3248,7 @@ async def loop_mode():
                                                  and now >= next_cycle)):
                 rerun = False
                 st["last_run"] = int(now)
+                st["next_cycle_at"] = 0
                 cycle_task = asyncio.create_task(
                     run_cycle(http, cfg, st, portals.Deadline(RUN_BUDGET_SEC)))
                 dirty = True
