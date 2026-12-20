@@ -62,6 +62,9 @@ DEFAULTS = {
     "delay": 1.2,
     "headers": {},
     "retries": 2,
+    "token_url": "",
+    "token_header": "",
+    "page_size": 0,
     "wbs_default": "",
 }
 
@@ -356,21 +359,44 @@ def district_from_plz(text) -> str:
     return f"{m.group(1)} {bezirk}" if bezirk else ""
 
 
+def _has_bezirk(text: str) -> bool:
+    f = _fold(text)
+    return any(_fold(b) in f for b in _BEZIRK_PLZ)
+
+
 def _district(text) -> str | None:
     t = text or ""
     m = re.search(r"\b(1\d{4})\s+Berlin(?:\s+([A-ZÄÖÜ][\wÄÖÜäöüß-]+))?", t)
     if m:
         plz = m.group(1)
         parts = [plz]
-        if m.group(2):
-            parts.append(m.group(2))
-        else:
-            bezirk = bezirk_for_plz(plz)
-            if bezirk:
-                parts.append(bezirk)
+        extra = (m.group(2) or "").strip()
+        bezirk = bezirk_for_plz(plz)
+        if extra and extra in _BEZIRK_PLZ:
+            parts.append(extra)
+        elif bezirk:
+            parts.append(bezirk)
+        elif extra:
+            parts.append(extra)
         return " ".join(parts)
     mapped = district_from_plz(t)
     return mapped or None
+
+
+def _wbs_from_text(text) -> str:
+    """WBS state from free text: "none", "required" or ""."""
+    low = (text or "").lower()
+    if not low:
+        return ""
+    if re.search(r"ohne\s+(?:wbs|wohnberechtigungsschein)|"
+                 r"(?:kein|keinen|keiner)\s+(?:wbs|wohnberechtigungsschein)", low):
+        return "none"
+    if re.search(r"(?:wbs|wohnberechtigungsschein)[^.|]{0,30}"
+                 r"(?:nicht erforderlich|nicht nötig|nicht notwendig|\bnein\b)", low):
+        return "none"
+    if re.search(r"\b(?:wbs|wohnberechtigungsschein)\b", low):
+        return "required"
+    return ""
 
 
 def _is_listing_href(href: str, p: dict) -> bool:
@@ -514,14 +540,7 @@ def _parse_html(name: str, text: str, page_url: str, p: dict) -> list[dict]:
                              for z in plzs)
             district = "" if plzs and not berlin_plz else "Berlin"
         street = extract_street(" ".join(filter(None, [title, district, body])))
-        wbs = ""
-        low = body.lower()
-        if re.search(r"wbs[^.|]{0,25}(nicht erforderlich|nicht nötig|\bnein\b)", low):
-            wbs = "none"
-        elif re.search(r"\bwbs\b", low):
-            wbs = "required"
-        if not wbs:
-            wbs = str(p.get("wbs_default") or "")
+        wbs = _wbs_from_text(body) or str(p.get("wbs_default") or "")
         out.append({
             "key": _make_key(name, href, p),
             "source": name,
@@ -641,14 +660,18 @@ def _json_ads(name: str, items: list, p: dict, page_url: str) -> list[dict]:
         link = g("url")
         tpl = p.get("url_tpl") or ""
         if not link and tpl and ident not in (None, ""):
-            link = str(tpl).format(id=quote(str(ident), safe=""))
+            try:
+                link = str(tpl).format(
+                    id=quote(str(ident), safe=""),
+                    slug=quote(str(g("slug") or ident), safe=""))
+            except (KeyError, IndexError, ValueError):
+                link = ""
         if not link:
             continue
         url = urljoin(page_url, str(link))
         if not url.startswith("http"):
             continue
         title = str(g("title") or "Immobilie")
-        district = str(g("district") or "") or "Berlin"
         body = str(g("body") or "")
         extra = []
         for f in p.get("body_extra") or []:
@@ -657,6 +680,16 @@ def _json_ads(name: str, items: list, p: dict, page_url: str) -> list[dict]:
                 extra.append(f"{f.split('.')[-1]}: {val}")
         if extra:
             body = (body + " " + " ".join(extra)).strip()
+        text = f"{title} {body}"
+        district = str(g("district") or "").strip()
+        if re.fullmatch(r"\d{5}", district):
+            district = _district(district) or district
+        elif district and not _has_bezirk(district):
+            mapped = _district(text)
+            if mapped:
+                district = f"{district}, {mapped}"
+        if not district:
+            district = _district(text) or "Berlin"
         raw_price = g("price")
         price = _num(raw_price, int) if raw_price is not None else None
         if price is None:
@@ -665,7 +698,9 @@ def _json_ads(name: str, items: list, p: dict, page_url: str) -> list[dict]:
             ident = hashlib.sha1(url.encode()).hexdigest()[:12]
         wbs = ""
         wbs_raw = g("wbs")
-        if wbs_raw not in (None, ""):
+        if isinstance(wbs_raw, bool):
+            wbs = "required" if wbs_raw else "none"
+        elif wbs_raw not in (None, ""):
             ws = str(wbs_raw).strip().lower()
             if ws in ("1", "true", "ja", "yes", "required", "erforderlich"):
                 wbs = "required"
@@ -673,6 +708,11 @@ def _json_ads(name: str, items: list, p: dict, page_url: str) -> list[dict]:
                 wbs = "none"
             else:
                 wbs = "unknown"
+        if not wbs:
+            wbs = _wbs_from_text(text) or str(p.get("wbs_default") or "")
+        street = str(g("street") or "").strip() if m.get("street") else ""
+        if not street:
+            street = extract_street(text)
         out.append({
             "key": f"portal:{name}:{ident}",
             "source": name,
@@ -683,7 +723,7 @@ def _json_ads(name: str, items: list, p: dict, page_url: str) -> list[dict]:
             "rooms": _num(g("rooms")),
             "district": district[:80],
             "body": body[:MAX_BODY],
-            "street": extract_street(title),
+            "street": street,
             "developer": p.get("developer") or name,
             "wbs": wbs,
         })
@@ -716,6 +756,26 @@ async def _fetch_one(http, name: str, base_url: str, p: dict,
     headers = dict(BASE_HEADERS)
     headers["Referer"] = p.get("home") or base_url
     headers.update(p.get("headers") or {})
+    if p.get("token_url"):
+        turl = str(p["token_url"])
+        try:
+            tr = await http.get(turl,
+                                 headers={**BASE_HEADERS, "Accept": "application/json",
+                                          "Referer": p.get("home") or base_url},
+                                 timeout=dl.timeout(REQUEST_TIMEOUT),
+                                 follow_redirects=True)
+        except httpx.HTTPError as exc:
+            raise httpx.HTTPError(f"{name}: token {type(exc).__name__}") from exc
+        if tr.status_code != 200:
+            raise PortalError(f"{name}: token HTTP {tr.status_code}")
+        try:
+            token = str((tr.json() or {}).get("token") or "")
+        except ValueError:
+            token = ""
+        if not token:
+            raise PortalError(f"{name}: empty token")
+        if p.get("token_header"):
+            headers[str(p["token_header"])] = token
     pages = max(1, int(p.get("pages") or 1))
     out: list[dict] = []
     rendered = False
@@ -728,7 +788,9 @@ async def _fetch_one(http, name: str, base_url: str, p: dict,
             tpl = p.get("page_url") or ""
             if not tpl:
                 break
-            url = str(tpl).format(page=page)
+            size = int(p.get("page_size") or 0)
+            url = str(tpl).format(page=page,
+                                  offset=(page - 1) * size if size else "")
         text = None
         try:
             if (p.get("method") or "GET").upper() == "POST":
@@ -755,6 +817,8 @@ async def _fetch_one(http, name: str, base_url: str, p: dict,
                 html = None
             if html:
                 ads = _parse_page(name, html, url, p)
+        if page > 1 and not ads:
+            break
         out.extend(ads)
         if page < pages:
             await asyncio.sleep(float(p.get("delay") or 1.2) + random.random() * 0.6)

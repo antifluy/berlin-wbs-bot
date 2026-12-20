@@ -68,7 +68,7 @@ DEFAULTS = {
     "radius_km": 10,
     "household_size": 1,
     "wbs_level": 100,
-    "daily_summary_hour": 18,
+    "daily_summary_hour": 20,
     "pages": {"inberlinwohnen": 4, "kleinanzeigen": 3, "wggesucht": 1},
     "sources": {"inberlinwohnen": True, "kleinanzeigen": True,
                 "wggesucht": False, "immoscout": False,
@@ -302,16 +302,27 @@ def normalize_portal_rows(st: dict) -> None:
     rows = st.get("listings") or {}
     if not isinstance(rows, dict):
         return
+    pdata = portals.load()
     for row in rows.values():
-        if not isinstance(row, dict) or row.get("source") != "adler":
+        if not isinstance(row, dict):
             continue
-        dist = str(row.get("district") or "").strip()
-        if not dist or dist == "Berlin" or re.fullmatch(r"\d{5}", dist):
-            fixed = portals._district(row.get("body") or "")
-            if fixed:
-                row["district"] = fixed
+        src = row.get("source")
+        if src == "adler":
+            dist = str(row.get("district") or "").strip()
+            if not dist or dist == "Berlin" or re.fullmatch(r"\d{5}", dist):
+                fixed = portals._district(row.get("body") or "")
+                if fixed:
+                    row["district"] = fixed
+        if src not in pdata:
+            continue
         if not row.get("wbs"):
-            row["wbs"] = "none"
+            txt = " ".join(filter(None, [str(row.get("title") or ""),
+                                         str(row.get("body") or "")]))
+            wbs = portals._wbs_from_text(txt)
+            if not wbs:
+                wbs = str((pdata.get(src) or {}).get("wbs_default") or "")
+            if wbs:
+                row["wbs"] = wbs
 
 
 def prune_portal_state(st: dict) -> None:
@@ -1648,7 +1659,7 @@ async def maybe_send_daily(http, cfg, st) -> int:
     for chat_id in subs:
         ucfg = user_cfg(st, cfg, chat_id)
         try:
-            hour = int(ucfg.get("daily_summary_hour", 18))
+            hour = int(ucfg.get("daily_summary_hour", 20))
         except (TypeError, ValueError):
             hour = 18
         if hour < 0 or now.hour < hour:
@@ -1661,7 +1672,6 @@ async def maybe_send_daily(http, cfg, st) -> int:
         lines = [
             f"📊 <b>Итог дня</b> ({now.strftime('%d.%m')})",
             f"Новых квартир: {int(ds.get('new') or 0)}",
-            f"Подешевели: {int(ds.get('price_down') or 0)}",
             f"Снято с сайта: {int(ds.get('removed') or 0)}",
             f"Сейчас в базе под твои фильтры: {len(active)}",
         ]
@@ -1813,6 +1823,20 @@ async def _enrich_geo(http, cfg, st, ad: Ad, dl, budget: list[int]):
     await asyncio.sleep(1.0)
 
 
+def _wbs_from_detail(text: str) -> str:
+    """WBS state from structured fields on a detail page (not from menu links)."""
+    t = text or ""
+    if re.search(r"(?:WBS|Wohnberechtigungsschein)\s*(?:erforderlich)?\s*[:\-]?\s*"
+                 r"(?:nein|nicht erforderlich|nicht nötig|kein)\b", t, re.I):
+        return "none"
+    if re.search(r"(?:WBS|Wohnberechtigungsschein)\s*(?:erforderlich)?\s*[:\-]?\s*"
+                 r"(?:ja|erforderlich)\b", t, re.I):
+        return "required"
+    if re.search(r"(?:ohne|kein(?:en)?)\s+(?:WBS|Wohnberechtigungsschein)\b", t, re.I):
+        return "none"
+    return ""
+
+
 async def _enrich_wbs(http, cfg, st, ad: Ad, dl, budget: list[int]):
     """Fill WBS state from the card text, then (for the joint portal) from the
     landlord detail page once per listing; results are cached in state."""
@@ -1829,13 +1853,18 @@ async def _enrich_wbs(http, cfg, st, ad: Ad, dl, budget: list[int]):
         elif re.search(r"\bwbs\b", low):
             ad.wbs = "required"
     state = (ad.wbs or "").strip().lower()
-    if state not in ("required", "unknown") or ad.wbs_label or ad.wbs_special:
+    pconf = portals.get(ad.source) if ad.source else {}
+    detail_wbs = bool(pconf.get("detail_wbs"))
+    need_detail = state in ("required", "unknown") or (not state and detail_wbs)
+    if not need_detail or ad.wbs_label or ad.wbs_special:
         return
     cache = st.setdefault("wbs_cache", {})
     hit = cache.get(ad.url)
-    if isinstance(hit, dict):
+    if isinstance(hit, dict) and ("wbs" in hit or not detail_wbs):
         ad.wbs_label = ad.wbs_label or str(hit.get("label") or "")
         ad.wbs_special = ad.wbs_special or bool(hit.get("special"))
+        if not ad.wbs and hit.get("wbs"):
+            ad.wbs = str(hit.get("wbs"))
         return
     if budget[0] <= 0 or dl.expired() or dl.left() < 30:
         return
@@ -1853,9 +1882,12 @@ async def _enrich_wbs(http, cfg, st, ad: Ad, dl, budget: list[int]):
                 dspecial = True
             ad.wbs_label = ad.wbs_label or dlabel
             ad.wbs_special = ad.wbs_special or dspecial
+            if not ad.wbs:
+                ad.wbs = _wbs_from_detail(dtext)
     except Exception as exc:
         log.info("wbs enrich failed %s: %s", ad.url, str(exc)[:80])
-    cache[ad.url] = {"label": ad.wbs_label, "special": bool(ad.wbs_special)}
+    cache[ad.url] = {"label": ad.wbs_label, "special": bool(ad.wbs_special),
+                     "wbs": ad.wbs}
     await asyncio.sleep(0.25)
 
 
@@ -2156,6 +2188,70 @@ async def send_alert(http, cfg, st, text: str, key: str = "alert",
     return n
 
 
+async def send_owner(http, cfg, st, text: str) -> int:
+    """Service message to the owner only."""
+    owners = [cid for cid in list(st.get("subs") or [])
+              if is_owner(st, cid, cfg)]
+    n = 0
+    for chat_id in owners:
+        await send(http, cfg, chat_id, text)
+        await asyncio.sleep(0.3)
+        n += 1
+    return n
+
+
+def _portal_quality_issues(st: dict) -> list[str]:
+    """Problems found in the latest developer-portal scan."""
+    stats = st.get("portal_stats") or {}
+    issues: list[str] = []
+    for name in portals.enabled_names():
+        s = stats.get(name) or {}
+        status = s.get("status") or ("?" if s else "—")
+        if status != "ok":
+            if status == "empty":
+                issues.append(f"• {name}: 0 объявлений (сайт пуст или сломался парсер)")
+            elif status == "—":
+                issues.append(f"• {name}: ещё не опрашивалась")
+            else:
+                issues.append(f"• {name}: не ответила ({status})")
+            continue
+        q = s.get("quality") or {}
+        n = int(q.get("n") or 0)
+        if n <= 0:
+            continue
+        for field, label in (("district", "район не определяется"),
+                             ("wbs", "WBS не указан"),
+                             ("price", "цена не определяется"),
+                             ("size", "площадь не определяется")):
+            got = int(q.get(field) or 0)
+            if got * 2 < n:
+                issues.append(f"• {name}: {label} — у {n - got} из {n}")
+    return issues
+
+
+async def check_portal_quality(http, cfg, st) -> int:
+    """Once a day check parsed fields of all enabled developer portals and
+    send problems to the owner only."""
+    day = _today_berlin()
+    pq = st.setdefault("portal_quality", {})
+    if pq.get("day") == day:
+        return 0
+    pq["day"] = day
+    issues = _portal_quality_issues(st)
+    pq["issues"] = issues
+    pq["ts"] = int(time.time())
+    if not issues:
+        log.info("portal quality ok")
+        return 0
+    text = (f"🔍 <b>Проверка данных застройщиков</b> ({day[8:10]}.{day[5:7]})\n"
+            + "\n".join(issues)
+            + "\n\nПроверь парсер площадки или напиши /portals.")
+    n = await send_owner(http, cfg, st, text)
+    if n:
+        log.warning("portal quality alert: %s", "; ".join(issues)[:200])
+    return n
+
+
 async def _mark_removed(http, cfg, st, name, ads, pushed, dl):
     """A portal returned its full list: rows of this portal that vanished are
     reported once as removed."""
@@ -2339,6 +2435,13 @@ async def run_cycle(http, cfg, st, dl) -> int:
         try:
             raw, used = await portals.fetch(http, name, cached_url=cached, dl=dl)
             ads = _to_ads(raw)
+            quality = {
+                "n": len(ads),
+                "district": sum(1 for a in ads if a.district),
+                "wbs": sum(1 for a in ads if a.wbs),
+                "price": sum(1 for a in ads if a.price),
+                "size": sum(1 for a in ads if a.size),
+            }
         except portals.PortalEmpty as exc:
             log.warning("portal %s EMPTY: %s", name, exc)
             stats[name] = {"count": 0, "status": "empty",
@@ -2359,7 +2462,8 @@ async def run_cycle(http, cfg, st, dl) -> int:
             continue
         st.setdefault("portal_urls", {})[name] = used
         stats[name] = {"count": len(ads), "status": "ok", "error": "",
-                       "ts": int(time.time()), "url": used}
+                       "ts": int(time.time()), "url": used,
+                       "quality": quality}
         scanned += len(ads)
         log.info("portal %s: %d ads from %s", name, len(ads), used)
         pushed, capped = await _ingest(http, cfg, st, _sort_priority(st, cfg, ads),
@@ -2367,6 +2471,8 @@ async def run_cycle(http, cfg, st, dl) -> int:
         if capped:
             return pushed
         pushed = await _mark_removed(http, cfg, st, name, ads, pushed, dl)
+
+    await check_portal_quality(http, cfg, st)
 
     for name, fetcher in FETCHERS.items():
         if not (cfg.get("sources") or {}).get(name):
@@ -2596,8 +2702,8 @@ async def cmd_status(http, cfg, chat_id: int, st: dict):
                  f"дешевле {int(ds.get('price_down') or 0)}, "
                  f"снято {int(ds.get('removed') or 0)}")
     lines.append("Дневная сводка: " +
-                 (f"в {int(cfg.get('daily_summary_hour', 18))}:00 по Берлину"
-                  if int(cfg.get("daily_summary_hour", 18)) >= 0
+                 (f"в {int(cfg.get('daily_summary_hour', 20))}:00 по Берлину"
+                  if int(cfg.get("daily_summary_hour", 20)) >= 0
                   else "выключена"))
     await send(http, cfg, chat_id, "<pre>" + html.escape("\n".join(lines)) + "</pre>")
 

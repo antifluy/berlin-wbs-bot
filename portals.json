@@ -68,7 +68,8 @@
       "size": "",
       "rooms": "",
       "district": "",
-      "delay": 1.2
+      "delay": 1.2,
+      "wbs_default": "none"
     },
     "howoge": {
       "enabled": true,
@@ -88,7 +89,8 @@
         "size": "area",
         "rooms": "rooms",
         "district": "district",
-        "body": "notice"
+        "body": "notice",
+        "wbs": "wbs"
       },
       "body_extra": [
         "wbs"
@@ -120,7 +122,8 @@
       "size": ".flaeche|.area",
       "rooms": ".zimmer|.rooms",
       "district": ".ort|.lage|.adresse",
-      "delay": 1.2
+      "delay": 1.2,
+      "detail_wbs": true
     },
     "gesobau": {
       "enabled": true,
@@ -141,7 +144,8 @@
       "size": ".flaeche|.area",
       "rooms": ".zimmer|.rooms",
       "district": ".ort|.lage|.adresse",
-      "delay": 1.2
+      "delay": 1.2,
+      "detail_wbs": true
     },
     "gewobag": {
       "enabled": true,
@@ -162,7 +166,8 @@
       "size": ".flaeche|.area",
       "rooms": ".zimmer|.rooms",
       "district": ".ort|.lage|.adresse",
-      "delay": 1.2
+      "delay": 1.2,
+      "wbs_default": "none"
     },
     "stadtundland": {
       "enabled": true,
@@ -208,6 +213,7 @@
         "address.postal_code",
         "details.immoSubType"
       ],
+      "wbs_default": "none",
       "delay": 0.5
     },
     "wgf": {
@@ -229,7 +235,102 @@
       "size": "",
       "rooms": "",
       "district": "",
-      "delay": 1.2
+      "delay": 1.2,
+      "wbs_default": "none"
+    },
+    "vonovia": {
+      "enabled": true,
+      "kind": "json",
+      "developer": "Vonovia",
+      "home": "https://www.vonovia.de/",
+      "url": "https://www.vonovia.de/api/real-estate/list?rentType=miete&city=Berlin&immoType=wohnung",
+      "url_candidates": [],
+      "pages": 4,
+      "page_size": 15,
+      "page_url": "https://www.vonovia.de/api/real-estate/list?rentType=miete&city=Berlin&immoType=wohnung&offset={offset}",
+      "token_url": "https://www.vonovia.de/api/real-estate/search-token",
+      "token_header": "X-VON-Search-Token",
+      "headers": {
+        "Accept": "application/json",
+        "Referer": "https://www.vonovia.de/"
+      },
+      "items": "results",
+      "map": {
+        "id": "wrk_id",
+        "title": "titel",
+        "price": "preis",
+        "size": "groesse",
+        "rooms": "anzahl_zimmer",
+        "district": "plz",
+        "street": "strasse",
+        "slug": "slug"
+      },
+      "url_tpl": "https://www.vonovia.de/zuhause-finden/immobilien/{slug}",
+      "body_extra": [
+        "ort",
+        "strasse",
+        "plz"
+      ],
+      "wbs_default": "unknown",
+      "delay": 0.6
+    },
+    "deutsche_wohnen": {
+      "enabled": true,
+      "kind": "json",
+      "developer": "Deutsche Wohnen",
+      "home": "https://www.deutsche-wohnen.com/",
+      "url": "https://www.deutsche-wohnen.com/api/deuwo-real-estate/list?rentType=miete&city=Berlin&immoType=wohnung",
+      "url_candidates": [],
+      "pages": 6,
+      "page_size": 15,
+      "page_url": "https://www.deutsche-wohnen.com/api/deuwo-real-estate/list?rentType=miete&city=Berlin&immoType=wohnung&offset={offset}",
+      "token_url": "https://www.deutsche-wohnen.com/api/real-estate/search-token",
+      "token_header": "X-VON-Search-Token",
+      "headers": {
+        "Accept": "application/json",
+        "Referer": "https://www.deutsche-wohnen.com/"
+      },
+      "items": "results",
+      "map": {
+        "id": "wrk_id",
+        "title": "titel",
+        "price": "preis",
+        "size": "groesse",
+        "rooms": "anzahl_zimmer",
+        "district": "plz",
+        "street": "strasse",
+        "slug": "slug"
+      },
+      "url_tpl": "https://www.deutsche-wohnen.com/mieten/mietangebote/{slug}",
+      "body_extra": [
+        "ort",
+        "strasse",
+        "plz"
+      ],
+      "wbs_default": "unknown",
+      "delay": 0.6
+    },
+    "charlotte": {
+      "enabled": true,
+      "kind": "html",
+      "developer": "Charlottenburger Baugenossenschaft",
+      "home": "https://charlotte1907.de/",
+      "url": "https://charlotte1907.de/wohnungsangebote/woechentliche-angebote",
+      "url_candidates": [],
+      "pages": 1,
+      "page_url": "",
+      "card": "div.content-block.white-bg",
+      "link": "a[href*='import_data'][href$='.pdf']",
+      "href_re": "import_data/[a-f0-9]{32}\\.pdf",
+      "ignore_href_re": "/wohnungsangebote/?$",
+      "id_re": "import_data/([a-f0-9]{32})\\.pdf",
+      "title": ".header-green",
+      "price": "",
+      "size": "",
+      "rooms": "",
+      "district": "h2",
+      "delay": 1.2,
+      "wbs_default": "none"
     }
   }
 }
