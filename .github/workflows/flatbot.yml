@@ -15,23 +15,31 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: doctor
+        run: |
+          echo "event=$GITHUB_EVENT_NAME ref=$GITHUB_REF_NAME default=${{ github.event.repository.default_branch }} fork=${{ github.event.repository.fork }}"
+          git log -1 --format='%h %ad %s' --date=iso
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: deps
-        run: pip install -r requirements.txt
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
 
       - name: run
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           PYTHONUNBUFFERED: "1"
+          PORTAL_PW: "1"
         run: python flatbot.py
 
       - name: persist state
