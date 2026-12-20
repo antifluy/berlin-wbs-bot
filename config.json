@@ -1,6 +1,6 @@
 {
   "bot_token": "",
-  "poll_interval_sec": 180,
+  "poll_interval_sec": 600,
   "silent_first_run": true,
   "radius_km": 10,
   "pages": { "kleinanzeigen": 2, "wggesucht": 1 },
@@ -14,7 +14,7 @@
     "max_size_m2": 150,
     "require_price": true,
     "districts": [],
-    "exclude_keywords": ["WG-Zimmer", "Tauschwohnung", "Untermiete", "Zwischenmiete", "nur an Frauen", "Seniorenwohnung"],
+    "exclude_keywords": ["WG-Zimmer", "Tauschwohnung", "Wohnungsswap", "Wohnungswap", "Wohnungstausch", "Untermiete", "Zwischenmiete", "nur an Frauen", "Seniorenwohnung"],
     "require_keywords": []
   }
 }

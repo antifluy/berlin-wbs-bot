@@ -2,7 +2,7 @@ name: flatbot
 
 on:
   schedule:
-    - cron: "2,12,22,32,42,52 * * * *"
+    - cron: "7 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -15,7 +15,10 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # GitHub kills a job at 6h. flatbot.py --loop stops by itself after
+    # LOOP_MAX_SEC (5h25m), then state is committed. The next scheduled or
+    # queued run starts right after and keeps the bot online 24/7.
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,7 +38,8 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           PYTHONUNBUFFERED: "1"
           PORTAL_PW: "1"
-        run: python flatbot.py
+          LOOP_MAX_SEC: "19500"
+        run: python flatbot.py --loop
 
       - name: persist state
         if: always()
