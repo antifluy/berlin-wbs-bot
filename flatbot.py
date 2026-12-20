@@ -446,6 +446,59 @@ def _district(text: str) -> str | None:
     return None
 
 
+_KA_SHORT_TERM_RE = re.compile(
+    r"\bzwischenmiete\w*|\bzwischenvermietung\w*|\buntermiete\w*|\buntervermietung\w*"
+    r"|\bkurzzeit\w*|\bkurzfristig\w*|\bferienwohnung\w*|\bferienapartment\w*"
+    r"|\bmonteurzimmer\b|\bmonteurwohnung\w*|\bairbnb\b|\bbefristet\w*"
+    r"|\btemporar\w*|\bprobe-?wohnen\b"
+    r"|\btauschwohnung\w*|\bwohnungss?wap\w*|\bwohnungstausch\w*"
+    r"|\btauschangebot\w*|\btausch\b|\btausche\b|\bzum\s+tausch\b"
+    r"|\bwohnung\s+zu\s+tauschen\b"
+    r"|\bfur\s+(?:max\.?|maximal|ca\.?|circa)?\s*\d+\s*(?:monate|monaten|wochen)\b"
+    r"|\b\d{1,2}\.\d{1,2}\.\s*(?:-|–|—|bis)\s*\d{1,2}\.\d{1,2}\."
+    r"|\b(?:januar|februar|marz|april|mai|juni|juli|august|september|oktober|november|dezember)"
+    r"\s*(?:-|–|—|bis)\s*(?:\d{1,2}\.?\s*)?(?:januar|februar|marz|april|mai|juni|juli|august|september|oktober|november|dezember)\b"
+    r"|\b\d{1,2}\.\s*(?:januar|februar|marz|april|mai|juni|juli|august|september|oktober|november|dezember)"
+    r"\s*(?:-|–|—|bis)\s*\d{1,2}\.",
+    re.I,
+)
+_KA_FURNISHED_RE = re.compile(
+    r"\bmobliert\w*|\bteilmobliert\w*|\bvollmobliert\w*|\bteilsmobliert\w*"
+    r"|\bhalbmobliert\w*|\b(?:teil|voll|teils|halb)\s+mobliert\w*"
+    r"|\bmit\s+mobeln\b|\bfurnished\b",
+    re.I,
+)
+_KA_UNFURNISHED_RE = re.compile(
+    r"\b(?:unmobliert\w*|nicht\s+mobliert\w*|kein\s+mobliert\w*|ohne\s+mobeln?)\b",
+    re.I,
+)
+_KA_JC_REJECT_RE = re.compile(
+    r"\bkein(?:e|en|er)?\s+(?:jobcenter|jc|hartz(?:\s*(?:iv|4))?|alg\s*(?:i+|2|ii)"
+    r"|burger(?:geld)?|sozialhilfe|sozialamt|mieter\s+mit\s+jobcenter"
+    r"|mietubernahme|ubernahme\s+der\s+miete)\b"
+    r"|\bjobcenter\s+(?:wird\s+)?(?:nicht|abgelehnt|ubernimmt\s+nicht)\b"
+    r"|\bnicht\s+(?:an\s+)?(?:uber\s+)?(?:das\s+)?jobcenter\b"
+    r"|\bhartz\s*(?:iv|4)\s+(?:nicht|nein|unerwunscht|verboten)\b",
+    re.I,
+)
+
+
+def _ka_eligible(ad: Ad) -> bool:
+    """Kleinanzeigen: only long-term, unfurnished/empty flats that Jobcenter
+    can rent; drop short-term, swap, sublet, furnished and anti-Jobcenter ads."""
+    raw = " ".join(filter(None, [ad.title, ad.body, ad.district]))
+    raw = raw.replace("–", "-").replace("—", "-")
+    hay = _fold(raw)
+    if not hay:
+        return True
+    if _KA_SHORT_TERM_RE.search(hay) or _KA_JC_REJECT_RE.search(hay):
+        return False
+    if is_wg(ad):
+        return False
+    clean = _KA_UNFURNISHED_RE.sub(" ", hay)
+    return not _KA_FURNISHED_RE.search(clean)
+
+
 async def kleinanzeigen(http, cfg, dl) -> list[Ad]:
     pages = int((cfg.get("pages") or {}).get("kleinanzeigen", 2))
     out: list[Ad] = []
@@ -475,7 +528,7 @@ async def kleinanzeigen(http, cfg, dl) -> list[Ad]:
             body = art.get_text(" ", strip=True)
             size, rooms = _size_rooms(body)
             title = title_el.get_text(" ", strip=True) if title_el else body[:80]
-            out.append(Ad(
+            ad = Ad(
                 key=f"ka:{adid}",
                 source="kleinanzeigen",
                 title=title,
@@ -489,7 +542,10 @@ async def kleinanzeigen(http, cfg, dl) -> list[Ad]:
                 body=body[:4000],
                 street=portals.extract_street(f"{title} {body[:1500]}"),
                 developer=SOURCE_NAMES["kleinanzeigen"],
-            ))
+            )
+            if not _ka_eligible(ad):
+                continue
+            out.append(ad)
         await asyncio.sleep(1.0 + random.random())
     return out
 
@@ -1151,6 +1207,8 @@ def developer_of(ad: Ad) -> str:
 
 def render(ad: Ad, index: int | None = None, cfg: dict | None = None) -> str:
     title = ad.title[:160]
+    if _priority_of(ad, cfg):
+        title = f"⭐ {title}"
     if index is not None:
         title = f"{index}. {title}"
     lines = [f"<b>{html.escape(title)}</b>",
@@ -1176,8 +1234,6 @@ def render(ad: Ad, index: int | None = None, cfg: dict | None = None) -> str:
         lines.append(f"🚪 Комнат: {_num_fmt(ad.rooms)}")
     if district:
         lines.append(f"🗺 Район: {html.escape(district)}")
-    if _priority_of(ad, cfg):
-        lines.append("⭐ Приоритетный район")
     if getattr(ad, "metro_min", None) is not None:
         st_name = getattr(ad, "metro_station", "") or ""
         metro = f"🚇 До метро: ~{ad.metro_min} мин"
@@ -1951,9 +2007,7 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
                             continue
                         else:
                             pushed += 1
-                        text = ((f"⭐ <b>Приоритетная квартира! Цена снижена: "
-                                 f"{old} € → {ad.price} €</b>\n\n" if prio else
-                                 f"💶 <b>Цена снижена: {old} € → {ad.price} €</b>\n\n")
+                        text = ((f"💶 <b>Цена снижена: {old} € → {ad.price} €</b>\n\n")
                                 + render(ad, cfg=ucfg))
                         await send(http, cfg, cid, text,
                                    reply_markup=_page_keyboard([ad.key],
@@ -2015,8 +2069,7 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
                     cap_hit = True
                     continue
                 pushed += 1
-            text = (("⭐ <b>Приоритетная квартира!</b>\n\n" if prio else "")
-                    + render(ad, cfg=ucfg))
+            text = render(ad, cfg=ucfg)
             await send(http, cfg, cid, text,
                        reply_markup=_page_keyboard([ad.key], chat_id=cid, st=st))
             await asyncio.sleep(0.3)
@@ -2611,7 +2664,7 @@ def _prio_menu(cfg: dict):
     text = ("⭐ <b>Приоритетные районы</b>\n"
             "Нажми на район, чтобы отметить или снять. Можно выбрать несколько.\n\n"
             "Что даёт приоритет:\n"
-            "• квартиры из этих районов приходят с меткой «⭐ Приоритетная квартира!»;\n"
+            "• квартиры из этих районов приходят со звёздочкой ⭐ рядом с названием;\n"
             "• они идут первыми и не теряются при лимите рассылки;\n"
             "• бот проверяет площадки чаще — примерно раз в минуту.\n\n"
             "Поиск идёт по всем районам: приоритет ничего не исключает.\n"
