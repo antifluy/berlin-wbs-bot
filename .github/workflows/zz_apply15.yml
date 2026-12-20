@@ -1,0 +1,28 @@
+name: zz apply15
+on:
+  workflow_dispatch:
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: apply
+        run: |
+          set -e
+          mkdir -p dl
+          for p in f00 f01 f02 f03 f04 f05 f06; do curl -fsSL "https://raw.githubusercontent.com/antifluy/berlin-wbs-bot/${GITHUB_SHA}/parts/$p" -o dl/$p; done
+          cat dl/f00 dl/f01 dl/f02 dl/f03 dl/f04 dl/f05 dl/f06 > p.diff.gz
+          echo "c2e5f0187403c8aef6734414ce09213967d074838c0f57f070bca33eda0e6596  p.diff.gz" | sha256sum -c -
+          gzip -dc p.diff.gz > p.diff
+          git apply p.diff
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add flatbot.py README.md config.json
+          git commit -m "Full Kleinanzeigen detail check, WBS level fit, reject stats, more pages, dedup"
+          git pull --rebase --autostash -q origin main
+          git push origin HEAD:main
