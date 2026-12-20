@@ -3,18 +3,31 @@
   "poll_interval_sec": 600,
   "silent_first_run": true,
   "radius_km": 10,
-  "pages": { "kleinanzeigen": 2, "wggesucht": 1 },
-  "sources": { "kleinanzeigen": true, "wggesucht": true, "immoscout": false },
+  "household_size": 1,
+  "wbs_level": 100,
+  "pages": { "inberlinwohnen": 2, "kleinanzeigen": 2, "wggesucht": 1 },
+  "sources": { "inberlinwohnen": true, "kleinanzeigen": true, "wggesucht": true, "immoscout": false },
   "filters": {
     "min_rent_warm": 0,
     "max_rent_warm": 650,
     "min_rooms": 1.0,
     "max_rooms": 3.0,
-    "min_size_m2": 35,
-    "max_size_m2": 150,
+    "min_size_m2": 20,
+    "max_size_m2": 50,
     "require_price": true,
     "districts": [],
-    "exclude_keywords": ["WG-Zimmer", "Tauschwohnung", "Wohnungsswap", "Wohnungswap", "Wohnungstausch", "Untermiete", "Zwischenmiete", "nur an Frauen", "Seniorenwohnung"],
+    "exclude_wg": true,
+    "wbs_ok_only": true,
+    "min_jobcenter_chance": "medium",
+    "exclude_keywords": [
+      "WG-Zimmer", "Wohngemeinschaft", "Tauschwohnung", "Wohnungsswap", "Wohnungswap",
+      "Wohnungstausch", "Untermiete", "Zwischenmiete", "nur an Frauen",
+      "Seniorenwohnung", "Seniorenresidenz", "Senioren", "ältere Menschen", "WohnAktiv", "Ruhestand",
+      "ab 50", "ab 55", "ab 60", "ab 65",
+      "Studentenwohnheim", "Studierendenwohnheim", "Wohnheim", "Studis", "Azubis",
+      "Studierende", "Studenten", "Auszubildende",
+      "besonderem Wohnbedarf", "möbliertes Zimmer"
+    ],
     "require_keywords": []
   }
 }

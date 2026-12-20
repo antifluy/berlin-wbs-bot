@@ -1,7 +1,7 @@
 {
   "portals": {
     "degewo": {
-      "enabled": true,
+      "enabled": false,
       "kind": "html",
       "developer": "degewo",
       "home": "https://www.degewo.de/",
@@ -22,7 +22,7 @@
       "delay": 1.2
     },
     "howoge": {
-      "enabled": true,
+      "enabled": false,
       "kind": "json",
       "developer": "HOWOGE",
       "home": "https://www.howoge.de/",
@@ -48,7 +48,7 @@
       "delay": 0.5
     },
     "wbm": {
-      "enabled": true,
+      "enabled": false,
       "kind": "html",
       "developer": "WBM",
       "home": "https://www.wbm.de/",
@@ -71,7 +71,7 @@
       "delay": 1.2
     },
     "gesobau": {
-      "enabled": true,
+      "enabled": false,
       "kind": "html",
       "developer": "GESOBAU",
       "home": "https://www.gesobau.de/",
@@ -100,11 +100,11 @@
       "url_candidates": [],
       "pages": 1,
       "page_url": "",
-      "card": "div.immobilie|article|li.objekt|div.teaser|div.card",
-      "link": "a[href]",
-      "href_re": "/(immobilie|immobiliensuche|objekt)[^\"']*\\d",
+      "card": "article|div.immobilie|li.objekt|div.teaser|div.card",
+      "link": "a[href*='/mietangebote/']",
+      "href_re": "/fuer-mietinteressentinnen/mietangebote/\\d{4}-\\d{5}-\\d{4}-\\d{4}",
       "ignore_href_re": "/(immobiliensuche|wohnungssuche)/?$",
-      "id_re": "([0-9]{4,})",
+      "id_re": "mietangebote/([\\w-]+)",
       "title": "h2|h3|h4",
       "price": ".preis|.price",
       "size": ".flaeche|.area",
@@ -117,23 +117,21 @@
       "kind": "html",
       "developer": "Stadt und Land",
       "home": "https://www.stadtundland.de/",
-      "url": "https://www.stadtundland.de/mieten/angebote-neubau",
+      "url": "https://www.stadtundland.de/wohnungssuche",
       "url_candidates": [],
       "pages": 1,
       "page_url": "",
       "card": "article|div.immobilie|li.objekt|div.teaser|div.card",
-      "link": "a[href]",
-      "href_re": "/(immobilie|immobiliensuche|objekt|angebot|wohnung)[^\"']*\\d",
+      "link": "a[href*='/wohnungssuche/']",
+      "href_re": "/wohnungssuche/\\d+",
       "ignore_href_re": "/(immobiliensuche|wohnungssuche)/?$",
-      "id_re": "([0-9]{4,})",
+      "id_re": "wohnungssuche/([\\w%/\u200b-]+)",
       "title": "h2|h3|h4",
       "price": ".preis|.price",
       "size": ".flaeche|.area",
       "rooms": ".zimmer|.rooms",
       "district": ".ort|.lage|.adresse",
       "delay": 1.2
-    },
-    "vonovia": { "enabled": false, "kind": "next" },
-    "deutsche_wohnen": { "enabled": false, "kind": "next" }
+    }
   }
 }
