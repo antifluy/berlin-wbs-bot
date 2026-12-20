@@ -251,6 +251,7 @@ def load_state() -> dict:
     st.setdefault("portal_urls", {})
     st.setdefault("listings", {})
     st.setdefault("wbs_cache", {})
+    st.setdefault("warm_cache", {})
     st.setdefault("geo_cache", {})
     st.setdefault("alerts", {})
     st.setdefault("hidden", {})
@@ -271,6 +272,8 @@ def load_state() -> dict:
         st["listings"] = {}
     if not isinstance(st["wbs_cache"], dict):
         st["wbs_cache"] = {}
+    if not isinstance(st["warm_cache"], dict):
+        st["warm_cache"] = {}
     if not isinstance(st["geo_cache"], dict):
         st["geo_cache"] = {}
     if not isinstance(st["alerts"], dict):
@@ -358,7 +361,7 @@ def prune_portal_state(st: dict) -> None:
     off = {n for n, p in data.items() if not (p or {}).get("enabled")}
     if not off:
         return
-    for key in ("portal_stats", "portal_urls"):
+    for key in ("portal_stats", "portal_urls", "warm_cache"):
         node = st.get(key)
         if isinstance(node, dict):
             for n in list(node):
@@ -2496,7 +2499,8 @@ async def run_cycle(http, cfg, st, dl) -> int:
             break
         cached = (st.get("portal_urls") or {}).get(name)
         try:
-            raw, used = await portals.fetch(http, name, cached_url=cached, dl=dl)
+            raw, used = await portals.fetch(http, name, cached_url=cached, dl=dl,
+                                            cache=st.setdefault("warm_cache", {}))
             ads = _to_ads(raw)
             pconf = portals.get(name)
             quality = {

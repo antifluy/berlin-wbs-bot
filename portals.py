@@ -779,17 +779,38 @@ def _parse_page(name: str, text: str, url: str, p: dict) -> list[dict]:
     return items
 
 
-async def _apply_detail_prices(http, ads: list[dict], p: dict,
-                               dl: Deadline) -> None:
+async def _apply_detail_prices(http, name: str, ads: list[dict], p: dict,
+                               dl: Deadline,
+                               cache: dict | None = None) -> None:
     """Use the warm rent from each detail page (list APIs often give cold
-    rent). If the warm rent cannot be read, the price stays empty."""
+    rent). If the warm rent cannot be read, the price stays empty.
+    cache[portal][url] = [cold_price, warm_price]: the detail page is opened
+    again only for a new ad or when the cold price in the list changed."""
     headers = dict(BASE_HEADERS)
     headers.update(p.get("headers") or {})
     headers["Accept"] = ("text/html,application/xhtml+xml,application/xml;q=0.9,"
                          "*/*;q=0.8")
+    pcache = None
+    if isinstance(cache, dict):
+        node = cache.get(name)
+        pcache = node if isinstance(node, dict) else {}
+        cache[name] = pcache
+        current = {str(ad.get("url") or "") for ad in ads}
+        for u in list(pcache):
+            if u not in current:
+                pcache.pop(u, None)
     sem = asyncio.Semaphore(5)
 
     async def one(ad: dict) -> None:
+        url = str(ad.get("url") or "")
+        cold = ad.get("price")
+        if pcache is not None and cold is not None:
+            hit = pcache.get(url)
+            if (isinstance(hit, (list, tuple)) and len(hit) == 2
+                    and hit[0] == cold and isinstance(hit[1], int)
+                    and hit[1] > 0):
+                ad["price"] = hit[1]
+                return
         warm = None
         async with sem:
             for attempt in range(2):
@@ -797,7 +818,7 @@ async def _apply_detail_prices(http, ads: list[dict], p: dict,
                     break
                 try:
                     await asyncio.sleep(0.1)
-                    r = await http.get(ad["url"], headers=headers,
+                    r = await http.get(url, headers=headers,
                                        timeout=dl.timeout(REQUEST_TIMEOUT),
                                        follow_redirects=True)
                     if r.status_code == 200:
@@ -809,12 +830,14 @@ async def _apply_detail_prices(http, ads: list[dict], p: dict,
                              type(exc).__name__)
                 await asyncio.sleep(0.8 + attempt)
         ad["price"] = warm
+        if pcache is not None and warm is not None and cold is not None:
+            pcache[url] = [cold, warm]
 
     await asyncio.gather(*(one(ad) for ad in ads))
 
 
 async def _fetch_one(http, name: str, base_url: str, p: dict,
-                     dl=NULL_DL) -> list[dict]:
+                     dl=NULL_DL, cache: dict | None = None) -> list[dict]:
     headers = dict(BASE_HEADERS)
     headers["Referer"] = p.get("home") or base_url
     headers.update(p.get("headers") or {})
@@ -895,7 +918,7 @@ async def _fetch_one(http, name: str, base_url: str, p: dict,
     if not uniq:
         raise PortalEmpty(f"{name}: 200 OK, zero listings ({base_url})")
     if p.get("detail_price"):
-        await _apply_detail_prices(http, uniq, p, dl)
+        await _apply_detail_prices(http, name, uniq, p, dl, cache)
     return uniq
 
 
@@ -960,7 +983,7 @@ async def autodiscover(http, name: str, p: dict, dl: Deadline) -> str | None:
 
 async def fetch(http, name: str, p: dict | None = None,
                 cached_url: str | None = None,
-                dl=NULL_DL) -> tuple[list[dict], str]:
+                dl=NULL_DL, cache: dict | None = None) -> tuple[list[dict], str]:
     p = p or get(name)
     cands = _candidates(p, cached_url)
     if not cands and not (p.get("home") or p.get("discover_from")):
@@ -975,7 +998,7 @@ async def fetch(http, name: str, p: dict | None = None,
             break
         for attempt in range(retries):
             try:
-                ads = await _fetch_one(http, name, base_url, p, dl)
+                ads = await _fetch_one(http, name, base_url, p, dl, cache)
                 return ads, base_url
             except PortalEmpty as exc:
                 empty_hit = True
@@ -995,7 +1018,7 @@ async def fetch(http, name: str, p: dict | None = None,
         found = await autodiscover(http, name, p, dl)
         if found:
             try:
-                ads = await _fetch_one(http, name, found, p, dl)
+                ads = await _fetch_one(http, name, found, p, dl, cache)
                 return ads, found
             except (PortalError, PortalEmpty, httpx.HTTPError) as exc:
                 errors.append(f"autodiscover {found}: {exc}")
