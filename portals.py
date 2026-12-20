@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Config-driven scraper for Berlin developer/landlord portals.
+"""Config-driven scraper for Berlin landlord portals (v2).
 
-Selectors live in portals.json, not in Python: a broken portal gets fixed by
-editing JSON from a phone. `--probe <name>` shows what the page really returns;
-`--discover <name>` finds the live search URL when a portal moves.
+Fixes over v1:
+  * session warm-up: homepage GET first, cookies carried into the search request
+  * autodiscover: when every candidate 404s or comes back empty, the homepage is
+    crawled for search-looking links and each is tested for real cards
+  * js fallback: kind=auto renders with Chromium via Playwright when the raw HTML
+    carries zero listings
+  * object links: the anchor inside the card wins; listing-page hrefs are
+    rejected by ignore_href_re; detail_url_tpl rebuilds a direct URL from the id
+  * retries per candidate with backoff; one portal failing never aborts the run
 
-Failure policy: one portal failing never aborts the run. Every fetch separates
-"the site said no" (PortalError), "the network said no" (httpx.HTTPError) and
-"the site said 200 with nothing in it" (PortalEmpty) — a captcha page looks
-exactly like a quiet market if you only count results.
+Failure policy: PortalError means the site said no, PortalEmpty means 200 with
+zero listings (anti-bot or layout change), httpx.HTTPError means the network did.
 """
 from __future__ import annotations
 
@@ -21,14 +25,14 @@ import random
 import re
 import unicodedata
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
 
 try:
     import fcntl
-except ImportError:  # non-POSIX dev box; Actions runners are Linux
+except ImportError:
     fcntl = None
 
 log = logging.getLogger("portals")
@@ -39,9 +43,9 @@ PORTALS_LOCK = PORTALS_PATH.with_suffix(".lock")
 DEFAULTS = {
     "enabled": False,
     "kind": "html",
+    "home": "",
     "url": "",
     "url_candidates": [],
-    "discover_from": "",
     "page_url": "",
     "pages": 1,
     "card": "",
@@ -52,9 +56,12 @@ DEFAULTS = {
     "rooms": "",
     "district": "",
     "href_re": "",
+    "ignore_href_re": "",
+    "detail_url_tpl": "",
     "id_re": r"([0-9]{4,})",
     "delay": 1.2,
     "headers": {},
+    "retries": 2,
 }
 
 BASE_HEADERS = {
@@ -62,31 +69,35 @@ BASE_HEADERS = {
                    "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"),
     "Accept-Language": "de-DE,de;q=0.9,en;q=0.6",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
 }
 
 SIGNAL = re.compile(r"(€|EUR|m²|Zimmer|Zi\.)", re.I)
 SEARCH_HINTS = re.compile(
-    r"(immobil|wohnung|miet|suche|angebot|objekt|apartment|freie)", re.I)
-API_HINTS = re.compile(
-    r"""["'](https?://[^"'\\ <>]*(?:/api/|/rest/|/graphql|\.json)[^"'\\ <>]*)["']""",
-    re.I)
+    r"(immobil|wohnung|miet|suche|angebot|objekt|apartment|freie|bestand)", re.I)
+SKIP_HINTS = re.compile(
+    r"(login|kontakt|impressum|datenschutz|cookie|agb|karriere|presse|"
+    r"mein[-_]?konto|bewerbung|newsletter)", re.I)
+HASH_RE = re.compile(r"[a-zA-Zа-яА-Я]{3,}")
+
 MAX_BODY = 4000
 REQUEST_TIMEOUT = 15
+AUTODISCOVER_MAX = 6
 
 
 class PortalError(RuntimeError):
-    """The site answered, but not with anything usable (4xx/5xx/wrong shape)."""
+    """Site answered, but not with anything usable."""
 
 
 class PortalEmpty(RuntimeError):
-    """200 OK and a parsable page, but zero listings. Usually anti-bot or a
-    silently changed layout — a warning, never 'no flats on the market'."""
+    """200 OK and a parsable page with zero listings."""
 
 
 class Deadline:
-    """Hard wall-clock budget. Every network loop asks it how long it may wait,
-    so a single slow portal can't push the job past the cron interval."""
-
     def __init__(self, seconds: float):
         import time
         self._end = time.monotonic() + seconds
@@ -151,14 +162,10 @@ def enabled_names() -> list[str]:
 
 
 def toggle_intent(name: str, flag: bool) -> bool:
-    """Validate a toggle request. The write happens later in apply_toggles,
-    so a command handler never races the workflow's commit."""
     return name in load()
 
 
 def apply_toggles(state: dict) -> list[str]:
-    """Apply pending /portal intents to portals.json under an exclusive lock.
-    Only this function writes portals.json."""
     intents = state.get("portal_toggles") or {}
     if not intents:
         return []
@@ -261,27 +268,69 @@ def _district(text) -> str | None:
     return None
 
 
+def _is_listing_href(href: str, p: dict) -> bool:
+    ig = p.get("ignore_href_re") or ""
+    if ig and re.search(ig, href or ""):
+        return True
+    return False
+
+
 def _card_href(card, p: dict) -> str | None:
-    if getattr(card, "name", "") == "a" and card.get("href"):
-        return card.get("href")
-    for sel in _sels(p.get("link") or "") or ["a[href]"]:
+    for attr in ("data-href", "data-url", "data-link", "data-detail-url"):
         try:
-            el = card.select_one(sel)
+            v = card.get(attr)
+        except Exception:
+            v = None
+        if v and str(v).startswith(("/", "http")):
+            if not _is_listing_href(str(v), p):
+                return str(v)
+    href_re = re.compile(p.get("href_re") or ".", re.I)
+    loose = None
+    sels = _sels(p.get("link") or "a[href]")
+    for sel in sels:
+        try:
+            els = card.select(sel)
         except Exception:
             continue
-        if el is not None and el.get("href"):
-            return el.get("href")
-    return None
+        for el in els:
+            h = el.get("href")
+            if not h or h.startswith("#") or h.startswith("javascript:"):
+                continue
+            if _is_listing_href(h, p):
+                continue
+            if href_re.search(h):
+                return h
+            if loose is None:
+                loose = h
+    return loose
 
 
-def _fallback_pairs(soup, href_re: str) -> list[tuple]:
-    """No usable card selector: grow each matching anchor to a text block."""
+def _detail_from_tpl(href: str, body: str, p: dict) -> str | None:
+    tpl = p.get("detail_url_tpl") or ""
+    if not tpl:
+        return None
+    m = re.search(p.get("id_re") or r"([0-9]{4,})", href or "")
+    if not m:
+        m = re.search(p.get("id_re") or r"([0-9]{4,})", body or "")
+    if not m:
+        return None
+    try:
+        return str(tpl).format(id=m.group(1))
+    except (KeyError, IndexError, ValueError):
+        return None
+
+
+def _fallback_pairs(soup, p: dict) -> list[tuple]:
+    href_re = p.get("href_re") or ""
     if not href_re:
         return []
     out, seen = [], set()
+    rx = re.compile(href_re, re.I)
     for a in soup.select("a[href]"):
         href = a.get("href") or ""
-        if not re.search(href_re, href) or href in seen:
+        if href.startswith("#") or _is_listing_href(href, p):
+            continue
+        if not rx.search(href) or href in seen:
             continue
         node, best = a, None
         for _ in range(5):
@@ -319,7 +368,7 @@ def _extract_cards(soup, p: dict) -> list[tuple]:
                 pairs.append((card, href))
         if pairs:
             return pairs
-    return _fallback_pairs(soup, p.get("href_re") or "")
+    return _fallback_pairs(soup, p)
 
 
 def _make_key(name: str, href: str, p: dict) -> str:
@@ -367,7 +416,6 @@ def _parse_html(name: str, text: str, page_url: str, p: dict) -> list[dict]:
 
 
 def _walk(obj, path: str):
-    """Dotted path with indexing: 'a.b[0].c'."""
     cur = obj
     for part in (path or "").split("."):
         if not part:
@@ -397,105 +445,53 @@ def _next_data(text: str):
         return None
 
 
-def _field(item, p: dict, key: str):
-    path = p.get(key) or ""
-    return _walk(item, path) if path else None
+# ---------------------------------------------------------------- render
+
+def _pw_render(url: str, p: dict) -> str:
+    from playwright.sync_api import sync_playwright
+    headers = dict(BASE_HEADERS)
+    headers.update(p.get("headers") or {})
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+        ctx = browser.new_context(
+            user_agent=headers["User-Agent"],
+            locale="de-DE",
+            viewport={"width": 412, "height": 915},
+        )
+        page = ctx.new_page()
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_timeout(3500)
+        html = page.content()
+        browser.close()
+        return html
 
 
-def _json_district(item, p: dict) -> str | None:
-    """Walk district_fields in order, dedupe, keep up to three informative parts.
-    address.city alone collapses every flat to 'Berlin', so it's last, not first."""
-    parts: list[str] = []
-    for path in (p.get("district_fields") or []):
-        val = _walk(item, path)
-        if val is None or isinstance(val, (dict, list)):
-            continue
-        s = str(val).strip()
-        if not s or s in parts:
-            continue
-        parts.append(s)
-        if len(parts) >= 3:
-            break
-    if not parts:
-        single = _field(item, p, "district_field")
-        if single:
-            parts = [str(single)]
-    return " ".join(parts) if parts else None
-
-
-def _json_url(item, p: dict) -> str | None:
-    """Absolute url_field wins; relative url_field and bare id both go through
-    url_tpl with the leading slash stripped, so one code path, one format."""
-    val = _field(item, p, "url_field")
-    rid = _field(item, p, "id_field")
-    tpl = p.get("url_tpl") or ""
-    if val:
-        s = str(val)
-        if s.startswith("http"):
-            return s
-        if tpl:
-            try:
-                return str(tpl).format(id=s.lstrip("/"))
-            except (KeyError, IndexError, ValueError):
-                pass
-        return s
-    if rid is not None and tpl:
-        try:
-            return str(tpl).format(id=str(rid).lstrip("/"))
-        except (KeyError, IndexError, ValueError):
-            return None
-    return None
-
-
-def _parse_items(name: str, data, page_url: str, p: dict) -> list[dict]:
-    items = _walk(data, p.get("items") or "") or []
-    if not isinstance(items, list):
-        raise PortalError(f"{name}: items path is not a list")
-    out = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        url_val = _json_url(item, p)
-        if not url_val:
-            continue
-        absolute = urljoin(page_url, url_val)
-        if not absolute.startswith("http"):
-            continue
-        title = str(_field(item, p, "title_field") or "Immobilie")
-        price = _num(_field(item, p, "price_field"), int)
-        if price is None:
-            price = _euro(_field(item, p, "price_field"))
-        size = _num(_field(item, p, "size_field"))
-        rooms = _num(_field(item, p, "rooms_field"))
-        district = _json_district(item, p) or "Berlin"
-        body = json.dumps(item, ensure_ascii=False)[:MAX_BODY]
-        out.append({
-            "key": _make_key(name, absolute, p),
-            "source": name,
-            "title": title[:180],
-            "url": absolute,
-            "price": price,
-            "size": size,
-            "rooms": rooms,
-            "district": district[:80],
-            "body": body,
-        })
-    return out
+async def _render(url: str, p: dict, dl: Deadline) -> str:
+    if os.environ.get("PORTAL_PW", "0") != "1":
+        raise PortalError("playwright disabled (set PORTAL_PW=1)")
+    if dl.expired():
+        raise PortalError("deadline hit before render")
+    try:
+        import playwright  # noqa: F401
+    except ImportError as exc:
+        raise PortalError("playwright not installed") from exc
+    return await asyncio.to_thread(_pw_render, url, p)
 
 
 # ---------------------------------------------------------------- fetch
 
-def _decode_json(text: str, where: str):
+async def _warmup(http, p: dict, dl: Deadline):
+    home = p.get("home") or p.get("discover_from") or ""
+    if not home:
+        return
     try:
-        return json.loads(text)
-    except json.JSONDecodeError as exc:
-        head = (text or "")[:120].replace("\n", " ")
-        raise PortalError(f"{where}: not JSON ({exc}); starts with {head!r}") from exc
+        await http.get(home, headers=BASE_HEADERS, timeout=dl.timeout(REQUEST_TIMEOUT),
+                       follow_redirects=True)
+    except httpx.HTTPError:
+        log.info("warmup failed for %s", home)
 
 
 def _candidates(p: dict, cached_url: str | None = None) -> list[str]:
-    """Working URL first (learned last run), then declared fallbacks, then the
-    canonical one. Order is the point: a stale cache costs one request."""
     out: list[str] = []
     for u in [cached_url, *(p.get("url_candidates") or []), p.get("url")]:
         if u and str(u) not in out:
@@ -503,16 +499,31 @@ def _candidates(p: dict, cached_url: str | None = None) -> list[str]:
     return out
 
 
+def _parse_page(name: str, text: str, url: str, p: dict) -> list[dict]:
+    kind = p.get("kind") or "html"
+    if kind == "html" or kind == "auto" or kind == "pw":
+        return _parse_html(name, text, url, p)
+    if kind == "json":
+        data = json.loads(text)
+    else:
+        data = _next_data(text)
+        if data is None:
+            raise PortalError(f"{name}: no __NEXT_DATA__")
+    items = _walk(data, p.get("items") or "") or []
+    return items if isinstance(items, list) else []
+
+
 async def _fetch_one(http, name: str, base_url: str, p: dict,
                      dl=NULL_DL) -> list[dict]:
-    """One candidate URL. Page 1 is base_url; pages 2..N come from page_url."""
     headers = dict(BASE_HEADERS)
+    headers["Referer"] = p.get("home") or base_url
     headers.update(p.get("headers") or {})
     pages = max(1, int(p.get("pages") or 1))
     out: list[dict] = []
+    rendered = False
     for page in range(1, pages + 1):
         if dl.expired():
-            raise PortalError(f"{name}: deadline hit before page {page}")
+            raise PortalError(f"{name}: deadline before page {page}")
         if page == 1:
             url = base_url
         else:
@@ -520,23 +531,27 @@ async def _fetch_one(http, name: str, base_url: str, p: dict,
             if not tpl:
                 break
             url = str(tpl).format(page=page)
+        text = None
         try:
             r = await http.get(url, headers=headers,
                                timeout=dl.timeout(REQUEST_TIMEOUT),
                                follow_redirects=True)
+            if r.status_code != 200:
+                raise PortalError(f"{name} HTTP {r.status_code} ({url})")
+            text = r.text
         except httpx.HTTPError as exc:
             raise httpx.HTTPError(f"{name}: {type(exc).__name__} on {url}") from exc
-        if r.status_code != 200:
-            raise PortalError(f"{name} HTTP {r.status_code} ({url})")
-        kind = p.get("kind") or "html"
-        if kind == "html":
-            out.extend(_parse_html(name, r.text, url, p))
-        else:
-            data = (_decode_json(r.text, f"{name} p{page}")
-                    if kind == "json" else _next_data(r.text))
-            if data is None:
-                raise PortalError(f"{name}: no __NEXT_DATA__ on page (JS-only render?)")
-            out.extend(_parse_items(name, data, url, p))
+        ads = _parse_page(name, text, url, p)
+        if not ads and (p.get("kind") in ("auto", "pw")) and not rendered:
+            rendered = True
+            try:
+                html = await _render(url, p, dl)
+            except PortalError as exc:
+                log.info("%s: render skipped (%s)", name, exc)
+                html = None
+            if html:
+                ads = _parse_page(name, html, url, p)
+        out.extend(ads)
         if page < pages:
             await asyncio.sleep(float(p.get("delay") or 1.2) + random.random() * 0.6)
     seen, uniq = set(), []
@@ -550,65 +565,113 @@ async def _fetch_one(http, name: str, base_url: str, p: dict,
     return uniq
 
 
+async def _quick_count(http, name: str, url: str, p: dict, dl=NULL_DL) -> int:
+    try:
+        r = await http.get(url, headers=BASE_HEADERS, timeout=dl.timeout(REQUEST_TIMEOUT),
+                           follow_redirects=True)
+    except httpx.HTTPError:
+        return -1
+    if r.status_code != 200:
+        return -2
+    try:
+        return len(_parse_page(name, r.text, url, p))
+    except Exception:
+        return -3
+
+
+async def autodiscover(http, name: str, p: dict, dl: Deadline) -> str | None:
+    """Crawl the homepage for search-looking links, test each, return the first
+    that yields cards. Used when every configured candidate is dead."""
+    home = p.get("home") or p.get("discover_from") or ""
+    if not home:
+        return None
+    try:
+        r = await http.get(home, headers=BASE_HEADERS, timeout=dl.timeout(REQUEST_TIMEOUT),
+                           follow_redirects=True)
+    except httpx.HTTPError as exc:
+        log.warning("%s autodiscover home failed: %s", name, exc)
+        return None
+    if r.status_code != 200:
+        return None
+    soup = BeautifulSoup(r.text, "html.parser")
+    host = urlparse(str(r.url)).netloc
+    cands, seen = [], set()
+    for a in soup.select("a[href]"):
+        href = a.get("href") or ""
+        txt = a.get_text(" ", strip=True)
+        if not href or href.startswith("#"):
+            continue
+        if not (SEARCH_HINTS.search(href) or SEARCH_HINTS.search(txt)):
+            continue
+        if SKIP_HINTS.search(href) or SKIP_HINTS.search(txt):
+            continue
+        url = urljoin(str(r.url), href)
+        if urlparse(url).netloc != host or url in seen:
+            continue
+        seen.add(url)
+        cands.append(url)
+    log.info("%s autodiscover: %d candidates from %s", name, len(cands), home)
+    tested = 0
+    for url in cands:
+        if dl.expired() or tested >= AUTODISCOVER_MAX:
+            break
+        tested += 1
+        n = await _quick_count(http, name, url, p, dl)
+        log.info("%s autodiscover: %s -> %s cards", name, url, n)
+        if n > 0:
+            return url
+        await asyncio.sleep(0.6)
+    return None
+
+
 async def fetch(http, name: str, p: dict | None = None,
                 cached_url: str | None = None,
                 dl=NULL_DL) -> tuple[list[dict], str]:
-    """Try candidates in order until one yields listings. Returns (ads, used_url)
-    so the caller can cache the winner. Raises PortalEmpty only when at least one
-    candidate answered 200-but-empty; otherwise PortalError."""
     p = p or get(name)
     cands = _candidates(p, cached_url)
-    if not cands:
-        raise PortalError(f"{name}: no url in portals.json")
+    if not cands and not (p.get("home") or p.get("discover_from")):
+        raise PortalError(f"{name}: no url and no home in portals.json")
     errors: list[str] = []
     empty_hit = False
+    retries = max(1, int(p.get("retries") or 2))
+    await _warmup(http, p, dl)
     for base_url in cands:
         if dl.expired():
             errors.append("deadline hit")
             break
-        try:
-            ads = await _fetch_one(http, name, base_url, p, dl)
-        except PortalEmpty as exc:
-            empty_hit = True
-            errors.append(str(exc))
-            log.info("%s: candidate empty, trying next: %s", name, base_url)
-            continue
-        except httpx.HTTPError as exc:
-            errors.append(f"{base_url}: {type(exc).__name__}")
-            continue
-        except PortalError as exc:
-            errors.append(str(exc))
-            continue
-        return ads, base_url
-    detail = " | ".join(errors[:4])
+        for attempt in range(retries):
+            try:
+                ads = await _fetch_one(http, name, base_url, p, dl)
+                return ads, base_url
+            except PortalEmpty as exc:
+                empty_hit = True
+                errors.append(str(exc))
+                break
+            except httpx.HTTPError as exc:
+                errors.append(f"{base_url}: {type(exc).__name__}")
+            except PortalError as exc:
+                errors.append(str(exc))
+                break
+            await asyncio.sleep(1.0 + attempt * 1.5)
+    if not dl.expired():
+        found = await autodiscover(http, name, p, dl)
+        if found:
+            try:
+                ads = await _fetch_one(http, name, found, p, dl)
+                return ads, found
+            except (PortalError, PortalEmpty, httpx.HTTPError) as exc:
+                errors.append(f"autodiscover {found}: {exc}")
+    detail = " | ".join(errors[:5])
     if empty_hit:
-        raise PortalEmpty(f"{name}: {len(cands)} candidates, all empty: {detail}")
-    raise PortalError(f"{name}: {len(cands)} candidates failed: {detail}")
+        raise PortalEmpty(f"{name}: all candidates empty: {detail}")
+    raise PortalError(f"{name}: all candidates failed: {detail}")
 
 
 # ---------------------------------------------------------------- probe
 
-async def _quick_count(http, url: str, p: dict, dl=NULL_DL) -> str:
-    try:
-        r = await http.get(url, headers=BASE_HEADERS, timeout=dl.timeout(REQUEST_TIMEOUT),
-                           follow_redirects=True)
-    except httpx.HTTPError as exc:
-        return f"NET {type(exc).__name__}"
-    if r.status_code != 200:
-        return f"HTTP {r.status_code}"
-    if (p.get("kind") or "html") == "html":
-        soup = BeautifulSoup(r.text, "html.parser")
-        return f"200 · карточек {len(_extract_cards(soup, p))}"
-    data = json.loads(r.text) if p.get("kind") == "json" else _next_data(r.text)
-    if data is None:
-        return "200 · нет __NEXT_DATA__"
-    items = _walk(data, p.get("items") or "")
-    return f"200 · items {len(items) if isinstance(items, list) else '?'}"
-
-
 async def probe(name: str, show: int = 2):
     p = get(name)
-    print(f"=== {name} :: kind={p.get('kind')}")
+    print(f"=== {name} :: kind={p.get('kind')} home={p.get('home')}")
     if not _candidates(p):
         print("  нет ни url, ни url_candidates")
         return
@@ -626,40 +689,18 @@ async def probe(name: str, show: int = 2):
             if r.status_code == 200:
                 break
         if r is None or r.status_code != 200:
-            print("  ни один кандидат не отдал 200")
+            print("  ни один кандидат не отдал 200 — пробую autodiscover")
+            found = await autodiscover(http, name, p, NULL_DL)
+            print("  autodiscover:", found or "ничего не нашлось")
             return
-    print(f"  {len(r.text)} байт")
-    if (p.get("kind") or "html") != "html":
-        if p.get("kind") == "json":
-            try:
-                data = json.loads(r.text)
-            except json.JSONDecodeError as exc:
-                print(f"  не JSON: {exc}; начало: {r.text[:200]!r}")
-                return
-        else:
-            data = _next_data(r.text)
-        if data is None:
-            print("  __NEXT_DATA__ не найден — страница рисуется в браузере")
-            return
-        items = _walk(data, p.get("items") or "")
-        print(f"  items: {len(items) if isinstance(items, list) else 'не список'}")
-        if isinstance(items, list) and items:
-            print(json.dumps(items[0], ensure_ascii=False)[:800])
-            print("  district_fields ->", _json_district(items[0], p))
-            print("  url ->", _json_url(items[0], p))
-        return
     soup = BeautifulSoup(r.text, "html.parser")
     pairs = _extract_cards(soup, p)
-    print(f"  карточек найдено: {len(pairs)}")
+    print(f"  карточек: {len(pairs)}   ссылок: {len({h for _, h in pairs})}")
     for _, href in pairs[:20]:
         print("    " + href[:140])
     for card, href in pairs[:show]:
         print(f"  --- {href}")
         print("  " + card.get_text(" ", strip=True)[:400])
-    if not pairs:
-        print("  совпадений нет. первые ссылки со страницы:")
-        for a in soup.select("a[href]")[:40]:
-            print("    " + str(a.get("href"))[:140])
 
 
 async def probe_all():
@@ -671,62 +712,29 @@ async def probe_all():
         print()
 
 
-async def discover(name: str, check: int = 10):
-    """Find the real search URL: scan the homepage for search-ish links, then
-    report HTTP status and card count for each. This is how a 404 gets fixed
-    without guessing — the page tells you its own addresses."""
-    p = get(name)
-    seeds = [u for u in [p.get("discover_from"), p.get("url")] if u]
-    if not seeds:
-        print(f"=== {name} :: нет discover_from и нет url")
-        return
+async def doctor():
+    """One screen per portal: candidates, statuses, autodiscover result."""
     async with httpx.AsyncClient(follow_redirects=True, timeout=REQUEST_TIMEOUT) as http:
-        for seed in seeds:
-            print(f"=== {name} :: seed {seed}")
-            try:
-                r = await http.get(seed, headers=BASE_HEADERS)
-            except httpx.HTTPError as exc:
-                print(f"  HTTPError {type(exc).__name__}: {exc}")
+        for name in names():
+            p = get(name)
+            if not p.get("enabled"):
+                print(f"--- {name} (выкл)")
                 continue
-            print(f"  HTTP {r.status_code}  final={r.url}  {len(r.text)} байт")
-            if r.status_code != 200:
-                print("  главная не отдаёт 200 — сайт лежит или раннер заблокирован")
-                continue
-            soup = BeautifulSoup(r.text, "html.parser")
-            host = str(r.url).split("/")[2]
-            seen, cands = set(), []
-            for a in soup.select("a[href]"):
-                href = a.get("href") or ""
-                txt = a.get_text(" ", strip=True)[:50]
-                if not (SEARCH_HINTS.search(href) or SEARCH_HINTS.search(txt)):
-                    continue
-                url = urljoin(str(r.url), href)
-                if not url.startswith("http") or url in seen:
-                    continue
-                if host not in url:
-                    continue
-                seen.add(url)
-                cands.append((url, txt))
-            print(f"  кандидатов на главной: {len(cands)}")
-            for url, txt in cands[:30]:
-                print(f"    {url}    {txt}")
-            print(f"  --- проверяю первые {min(check, len(cands))} на карточки")
-            for url, _ in cands[:check]:
-                print(f"    {await _quick_count(http, url, p):28}  {url}")
-                await asyncio.sleep(0.4)
-            apis = sorted(set(API_HINTS.findall(r.text)))[:15]
-            if apis:
-                print(f"  --- API-похожие URL в исходнике: {len(apis)}")
-                for u in apis:
-                    print(f"    {u}")
-            if _next_data(r.text) is not None:
-                print("  есть __NEXT_DATA__ — портал можно вести как kind=next")
-            print()
+            print(f"--- {name} kind={p.get('kind')}")
+            for cand in _candidates(p):
+                n = await _quick_count(http, name, cand, p, NULL_DL)
+                print(f"    {cand} -> {n}")
+            found = await autodiscover(http, name, p, NULL_DL)
+            print(f"    autodiscover -> {found or 'нет'}")
 
 
-async def discover_all():
-    for name in names():
-        try:
-            await discover(name)
-        except Exception as exc:
-            print(f"=== {name} :: ERROR {exc}\n")
+if __name__ == "__main__":
+    import sys
+    mode = sys.argv[1] if len(sys.argv) > 1 else "probe-all"
+    target = sys.argv[2] if len(sys.argv) > 2 else ""
+    if mode == "doctor":
+        asyncio.run(doctor())
+    elif mode == "probe" and target:
+        asyncio.run(probe(target))
+    else:
+        asyncio.run(probe_all())
