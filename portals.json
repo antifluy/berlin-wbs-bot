@@ -125,7 +125,7 @@
       "link": "a[href*='/wohnungssuche/']",
       "href_re": "/wohnungssuche/\\d+",
       "ignore_href_re": "/(immobiliensuche|wohnungssuche)/?$",
-      "id_re": "wohnungssuche/([\\w%/\u200b-]+)",
+      "id_re": "wohnungssuche/([\\w%/-]+)",
       "title": "h2|h3|h4",
       "price": ".preis|.price",
       "size": ".flaeche|.area",
