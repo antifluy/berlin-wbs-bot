@@ -5,6 +5,7 @@
   "radius_km": 10,
   "household_size": 1,
   "wbs_level": 100,
+  "daily_summary_hour": 18,
   "pages": { "inberlinwohnen": 2, "kleinanzeigen": 2, "wggesucht": 1 },
   "sources": { "inberlinwohnen": true, "kleinanzeigen": true, "wggesucht": false, "immoscout": false, "immowelt": true, "ohne_makler": true },
   "filters": {
