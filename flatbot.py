@@ -69,7 +69,7 @@ DEFAULTS = {
     "household_size": 1,
     "wbs_level": 100,
     "daily_summary_hour": 18,
-    "pages": {"inberlinwohnen": 2, "kleinanzeigen": 3, "wggesucht": 1},
+    "pages": {"inberlinwohnen": 4, "kleinanzeigen": 3, "wggesucht": 1},
     "sources": {"inberlinwohnen": True, "kleinanzeigen": True,
                 "wggesucht": False, "immoscout": False,
                 "immowelt": True, "ohne_makler": True},
@@ -446,6 +446,30 @@ def _district(text: str) -> str | None:
     return None
 
 
+_BERLIN_WORD_RE = re.compile(r"\bberlin\b", re.I)
+_BERLIN_PLZ_RE = re.compile(r"^(?:1[0-3]\d{3}|14[01]\d{2})$")
+
+
+def _ad_is_berlin(obj) -> bool:
+    """True when the ad is in Berlin. Explicit non-Berlin cities/PLZ are
+    rejected; Berlin-only sources stay trusted when no location is present."""
+    if isinstance(obj, dict):
+        vals = [obj.get(k) for k in ("title", "district", "body", "street")]
+        src = str(obj.get("source") or "")
+    else:
+        vals = [getattr(obj, k, None) for k in ("title", "district", "body", "street")]
+        src = str(getattr(obj, "source", "") or "")
+    txt = " ".join(str(v) for v in vals if v)
+    if _BERLIN_WORD_RE.search(txt):
+        return True
+    plzs = re.findall(r"\b(\d{5})\b", txt)
+    if any(_BERLIN_PLZ_RE.match(p) for p in plzs):
+        return True
+    if plzs:
+        return False
+    return src != "kleinanzeigen"
+
+
 _KA_SWAP_RE = re.compile(
     r"\btauschwohnung\w*|\bwohnungss?wap\w*|\bwohnungstausch\w*"
     r"|\btauschangebot\w*|\btausch\b|\btausche\b|\bzum\s+tausch\b"
@@ -498,6 +522,8 @@ def _ka_reject_reason(ad: Ad) -> str:
     hay = _fold(raw)
     if not hay:
         return ""
+    if not _ad_is_berlin(ad):
+        return "not_berlin"
     if _KA_SWAP_RE.search(_KA_NO_SWAP_RE.sub(" ", hay)):
         return "swap"
     if _KA_SHORT_TERM_RE.search(hay):
@@ -564,8 +590,8 @@ async def kleinanzeigen(http, cfg, dl, st: dict | None = None) -> list[Ad]:
             cache.pop(k, None)
     ka_stats = {"ts": now, "cards": 0, "kept": 0, "rejected": 0,
                 "short_term": 0, "swap": 0, "furnished": 0, "wg": 0,
-                "jobcenter": 0, "detail_checked": 0, "detail_rejected": 0,
-                "detail_cached": 0}
+                "jobcenter": 0, "not_berlin": 0, "detail_checked": 0,
+                "detail_rejected": 0, "detail_cached": 0}
     if st is not None:
         st["ka_filter_stats"] = ka_stats
     specs = [(page, "") for page in range(1, pages + 1)]
@@ -973,7 +999,7 @@ async def inberlinwohnen(http, cfg, dl) -> list[Ad]:
     Cards carry address, rooms, size, cold rent, extras, warm rent and WBS.
     Full scan on the first run (all pages), then only the newest pages."""
     full = bool(cfg.get("_ibw_full_scan"))
-    pages = 0 if full else int((cfg.get("pages") or {}).get("inberlinwohnen", 2))
+    pages = 0 if full else int((cfg.get("pages") or {}).get("inberlinwohnen", 4))
     out: list[Ad] = []
     seen: set[str] = set()
     total_pages: int | None = None
@@ -1110,9 +1136,16 @@ def parse_wbs_detail(txt: str) -> tuple[str, bool]:
     return label, special
 
 
-def _wbs_required_level(label: str) -> int | None:
-    m = re.search(r"\bWBS\s*(\d{3})\b", label or "", re.I)
-    return int(m.group(1)) if m else None
+def _wbs_label_match(label: str, level: int) -> bool:
+    """Chosen WBS level must match the level required by the listing.
+    A single level is exact; a range (WBS 100–160) accepts levels inside it."""
+    nums = [int(n) for n in re.findall(r"\b(\d{3})\b", label or "")
+            if 100 <= int(n) <= 220]
+    if not nums:
+        return True
+    if len(nums) == 1:
+        return nums[0] == level
+    return min(nums) <= level <= max(nums)
 
 
 def wbs_fit(ad: Ad, level: int = 100) -> tuple[bool, str]:
@@ -1126,12 +1159,12 @@ def wbs_fit(ad: Ad, level: int = 100) -> tuple[bool, str]:
         return False, "особые требования (возраст / особый жилой спрос) — не подходит"
     if state == "none" and not label:
         return True, "не нужен"
-    if state in ("required", "erforderlich", "ja") or label:
-        tail = f" ({label})" if label else ""
-        need = _wbs_required_level(label)
-        if need is not None and need > level:
-            return False, f"нужен{tail} — твой WBS {level} не подходит"
-        return True, f"нужен{tail} — твой WBS {level} подходит"
+    if label:
+        if not _wbs_label_match(label, level):
+            return False, f"нужен ({label}) — твой WBS {level} не подходит"
+        return True, f"нужен ({label}) — твой WBS {level} подходит"
+    if state in ("required", "erforderlich", "ja"):
+        return True, f"нужен (уровень не указан) — уточнить у застройщика (твой WBS {level})"
     if state == "unknown":
         return True, "неизвестно (уточнить у застройщика)"
     return True, "не указан"
@@ -1194,6 +1227,8 @@ def _fold(s: str) -> str:
 def _match_reject_reason(ad: Ad, f: dict, cfg: dict | None = None,
                          pre: bool = False) -> str:
     """Why the ad does not pass these filters; '' when it passes."""
+    if not _ad_is_berlin(ad):
+        return "not_berlin"
     price = ad.price
     if price is not None:
         if f.get("max_rent_warm") and price > f["max_rent_warm"]:
@@ -1438,13 +1473,15 @@ def _catalog_rows(st: dict, limit: int, cfg: dict | None = None,
                   chat_id=None) -> list[dict]:
     all_rows = st.get("listings") or {}
     rows = [r for r in all_rows.values()
-            if isinstance(r, dict) and not r.get("removed")]
+            if isinstance(r, dict) and not r.get("removed") and _ad_is_berlin(r)]
     if chat_id is not None:
         legacy = st.get("hidden") or {}
         mine = (st.get("hidden_by_user") or {}).get(str(chat_id)) or {}
         rows = [r for r in rows
                 if r.get("key") not in legacy and r.get("key") not in mine]
-    rows.sort(key=lambda r: ((_priority_of(r, cfg)), r.get("ts") or 0),
+    rows.sort(key=lambda r: (1 if _is_developer_ad(r) else 0,
+                             1 if _priority_of(r, cfg) else 0,
+                             r.get("ts") or 0),
               reverse=True)
     return rows[:limit]
 
@@ -1999,8 +2036,21 @@ def _has_priority_users(st: dict, cfg: dict) -> bool:
     return False
 
 
+_PRIVATE_SOURCES = {"kleinanzeigen", "immowelt", "ohne_makler",
+                    "wggesucht", "immoscout"}
+
+
+def _is_developer_ad(obj) -> bool:
+    """State-owned landlords and their portals (inberlinwohnen, HOWOGE,
+    degewo, Gewobag, GESOBAU, WBM, Stadt und Land, Berlinovo)."""
+    src = (obj.get("source") if isinstance(obj, dict)
+           else getattr(obj, "source", ""))
+    return str(src or "") not in _PRIVATE_SOURCES
+
+
 def _sort_priority(st: dict, cfg: dict, ads: list) -> list:
-    return sorted(ads, key=lambda a: 0 if _any_priority(st, cfg, a) else 1)
+    return sorted(ads, key=lambda a: (0 if _is_developer_ad(a) else 1,
+                                     0 if _any_priority(st, cfg, a) else 1))
 
 
 def _today_berlin() -> str:
@@ -2261,6 +2311,44 @@ async def run_cycle(http, cfg, st, dl) -> int:
     stats = st.setdefault("portal_stats", {})
     geo_budget = [20 if first else 8]
 
+    # Developer portals first: the bot's main focus is state-owned landlords.
+    for name in portals.enabled_names():
+        if dl.expired():
+            log.warning("deadline hit before portal %s", name)
+            break
+        cached = (st.get("portal_urls") or {}).get(name)
+        try:
+            raw, used = await portals.fetch(http, name, cached_url=cached, dl=dl)
+            ads = _to_ads(raw)
+        except portals.PortalEmpty as exc:
+            log.warning("portal %s EMPTY: %s", name, exc)
+            stats[name] = {"count": 0, "status": "empty",
+                           "error": str(exc)[:200], "ts": int(time.time()),
+                           "url": cached or ""}
+            continue
+        except httpx.HTTPError as exc:
+            log.warning("portal %s NET: %s", name, exc)
+            stats[name] = {"count": 0, "status": "net",
+                           "error": f"{type(exc).__name__}: {exc}"[:200],
+                           "ts": int(time.time()), "url": cached or ""}
+            continue
+        except Exception as exc:
+            log.warning("portal %s failed: %s", name, exc)
+            stats[name] = {"count": 0, "status": "error",
+                           "error": str(exc)[:200], "ts": int(time.time()),
+                           "url": cached or ""}
+            continue
+        st.setdefault("portal_urls", {})[name] = used
+        stats[name] = {"count": len(ads), "status": "ok", "error": "",
+                       "ts": int(time.time()), "url": used}
+        scanned += len(ads)
+        log.info("portal %s: %d ads from %s", name, len(ads), used)
+        pushed, capped = await _ingest(http, cfg, st, _sort_priority(st, cfg, ads),
+                                       first, pushed, dl, geo_budget)
+        if capped:
+            return pushed
+        pushed = await _mark_removed(http, cfg, st, name, ads, pushed, dl)
+
     for name, fetcher in FETCHERS.items():
         if not (cfg.get("sources") or {}).get(name):
             continue
@@ -2301,43 +2389,6 @@ async def run_cycle(http, cfg, st, dl) -> int:
     if st.get("ibw_full_scan") and not st.get("ibw_digest_sent"):
         n = await send_digest(http, cfg, st)
         log.info("first-scan digest: %d message(s)", n)
-
-    for name in portals.enabled_names():
-        if dl.expired():
-            log.warning("deadline hit before portal %s", name)
-            break
-        cached = (st.get("portal_urls") or {}).get(name)
-        try:
-            raw, used = await portals.fetch(http, name, cached_url=cached, dl=dl)
-            ads = _to_ads(raw)
-        except portals.PortalEmpty as exc:
-            log.warning("portal %s EMPTY: %s", name, exc)
-            stats[name] = {"count": 0, "status": "empty",
-                           "error": str(exc)[:200], "ts": int(time.time()),
-                           "url": cached or ""}
-            continue
-        except httpx.HTTPError as exc:
-            log.warning("portal %s NET: %s", name, exc)
-            stats[name] = {"count": 0, "status": "net",
-                           "error": f"{type(exc).__name__}: {exc}"[:200],
-                           "ts": int(time.time()), "url": cached or ""}
-            continue
-        except Exception as exc:
-            log.warning("portal %s failed: %s", name, exc)
-            stats[name] = {"count": 0, "status": "error",
-                           "error": str(exc)[:200], "ts": int(time.time()),
-                           "url": cached or ""}
-            continue
-        st.setdefault("portal_urls", {})[name] = used
-        stats[name] = {"count": len(ads), "status": "ok", "error": "",
-                       "ts": int(time.time()), "url": used}
-        scanned += len(ads)
-        log.info("portal %s: %d ads from %s", name, len(ads), used)
-        pushed, capped = await _ingest(http, cfg, st, _sort_priority(st, cfg, ads),
-                                       first, pushed, dl, geo_budget)
-        if capped:
-            return pushed
-        pushed = await _mark_removed(http, cfg, st, name, ads, pushed, dl)
 
     enabled = portals.enabled_names()
     if enabled and not dl.expired():
@@ -2437,8 +2488,8 @@ async def cmd_wbs(http, cfg, chat_id: int):
     lines.append(f"• климбонус (хороший дом): +{klima:.0f} €; с 07.2026 максимум 1,5× лимита")
     lines.append("Шанс: высокий — до лимита, средний — до лимита соцжилья, низкий — +5%.")
     lines.append("")
-    lines.append(f"Квартиры с «WBS нужен» подходят, если нужен WBS до {level}.")
-    lines.append(f"WBS выше {level} (140–220) бот отклоняет как неподходящие.")
+    lines.append(f"Бот показывает квартиры с требованием WBS {level} и квартиры без WBS.")
+    lines.append("Квартиры с другим уровнем WBS (например, 140 при твоём 100) отклоняются.")
     lines.append("Особые требования (возраст, особый жилой спрос, студенты, WG) — тоже минус.")
     lines.append("Поменять: /set household_size 2")
     await send(http, cfg, chat_id, "<pre>" + html.escape("\n".join(lines)) + "</pre>")
@@ -2752,7 +2803,7 @@ def _filter_lines(cfg: dict) -> list[str]:
         (f"🚇 До метро: до {walk} мин пешком" if walk
          else "🚇 До метро: без ограничения"),
         f"🏛 Шанс Jobcenter: {chance_txt}",
-        f"👤 Профиль: {h} чел., WBS {lvl}",
+        f"👤 Профиль: {h} чел., WBS {lvl} (квартиры под твой уровень WBS)",
         (f"🔎 Почти подходит: до +{near}% к цене" if near
          else "🔎 Почти подходит: выключено"),
         (f"⏰ Напоминание об отклике: через {remind} ч" if remind > 0
@@ -2769,6 +2820,7 @@ def _search_text(cfg: dict, st: dict, chat_id=None) -> str:
         "",
     ] + _filter_lines(cfg)
     lines.append("")
+    lines.append("Сначала показываются квартиры застройщиков (inberlinwohnen, HOWOGE, degewo и др.), потом частные.")
     lines.append("Нажми «⚙️ Изменить критерии», чтобы выбрать цену, площадь, комнаты, районы и метро.")
     return "\n".join(lines)
 
@@ -2987,7 +3039,11 @@ def _profile_wbs_menu(cfg: dict):
     rows = [[_btn(("✅ " if cur == v else "") + f"WBS {v}",
                   f"f|s|wbs|{v}")] for v in (100, 140, 160, 180, 220)]
     rows.append([_btn("🔙 Назад", "f|profile"), _btn("🏠 Мой поиск", "f|home")])
-    return "📄 <b>Уровень WBS</b>\nВыбери вариант:", _kb(rows)
+    text = (f"📄 <b>Уровень WBS</b>\nСейчас: WBS {cur}.\n"
+            f"Поиск покажет квартиры с требованием WBS {cur} и квартиры без WBS.\n"
+            "Квартиры с другим уровнем WBS отклоняются.\n"
+            "Выбери вариант:")
+    return text, _kb(rows)
 
 
 MENU_BUILDERS = {
@@ -3141,32 +3197,33 @@ async def _handle_filter_cb(http, cfg, st, cid: int, data: str, cb: dict):
 async def _handle_callback(http, cfg, st, cb: dict):
     cid = ((cb.get("message") or {}).get("chat") or {}).get("id")
     data = str(cb.get("data") or "")
-    try:
-        await tg_call(http, cfg["bot_token"], "answerCallbackQuery",
-                      callback_query_id=cb.get("id"))
-    except Exception:
-        pass
     if cid is None:
+        try:
+            await tg_call(http, cfg["bot_token"], "answerCallbackQuery",
+                          callback_query_id=cb.get("id"))
+        except Exception:
+            pass
         return
     if data.startswith("f|"):
+        try:
+            await tg_call(http, cfg["bot_token"], "answerCallbackQuery",
+                          callback_query_id=cb.get("id"))
+        except Exception:
+            pass
         await _handle_filter_cb(http, cfg, st, cid, data, cb)
         return
+    toast = ""
+    edit_msg = None
     if data.startswith("hide|"):
         key = data[5:]
         row = (st.get("listings") or {}).get(key)
         if row:
             now = int(time.time())
             user_hidden(st, cid)[key] = now
-        msg = cb.get("message") or {}
-        if msg.get("message_id"):
-            try:
-                await tg_call(http, cfg["bot_token"], "editMessageReplyMarkup",
-                              chat_id=cid, message_id=msg["message_id"],
-                              reply_markup={"inline_keyboard": []})
-            except Exception:
-                pass
-        if row:
-            await send(http, cfg, cid, "🙈 Скрыто для тебя. Другим подписчикам квартира ещё придёт.")
+            toast = "🙈 Скрыто для тебя"
+        else:
+            toast = "Квартиры уже нет в списке"
+        edit_msg = cb.get("message") or {}
     elif data.startswith("app|"):
         key = data[4:]
         row = (st.get("listings") or {}).get(key)
@@ -3175,27 +3232,39 @@ async def _handle_callback(http, cfg, st, cb: dict):
         if row or was:
             if was:
                 applied.pop(key, None)
+                toast = "↩️ Отметка снята"
             else:
                 applied[key] = int(time.time())
-        msg = cb.get("message") or {}
-        if msg.get("message_id"):
-            try:
-                await tg_call(http, cfg["bot_token"], "editMessageReplyMarkup",
-                              chat_id=cid, message_id=msg["message_id"],
-                              reply_markup={"inline_keyboard": []})
-            except Exception:
-                pass
-        if was:
-            await send(http, cfg, cid, "↩️ Отметка «отправлено» снята.")
-        elif row:
-            await send(http, cfg, cid,
-                       "✅ Отмечено: ты отправил заявку. Напоминание по этой квартире не придёт.")
+                toast = "✅ Откликнулся"
+        else:
+            toast = "Квартиры уже нет в списке"
+        edit_msg = cb.get("message") or {}
     elif data.startswith("more|"):
+        try:
+            await tg_call(http, cfg["bot_token"], "answerCallbackQuery",
+                          callback_query_id=cb.get("id"))
+        except Exception:
+            pass
         try:
             off = max(0, int(data.split("|", 1)[1]))
         except ValueError:
             off = 0
         await _send_catalog_page(http, cfg, st, cid, off, 5)
+        return
+    try:
+        params = {"callback_query_id": cb.get("id")}
+        if toast:
+            params["text"] = toast
+        await tg_call(http, cfg["bot_token"], "answerCallbackQuery", **params)
+    except Exception:
+        pass
+    if edit_msg and edit_msg.get("message_id"):
+        try:
+            await tg_call(http, cfg["bot_token"], "editMessageReplyMarkup",
+                          chat_id=cid, message_id=edit_msg["message_id"],
+                          reply_markup={"inline_keyboard": []})
+        except Exception:
+            pass
 
 
 async def handle_update(http, cfg, st, upd: dict) -> bool:
@@ -3341,7 +3410,8 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
         ka = st.get("ka_filter_stats") or {}
         ka_labels = (("short_term", "краткосрочные"), ("swap", "обмен"),
                      ("furnished", "меблированные"), ("wg", "WG"),
-                     ("jobcenter", "запрет Jobcenter"))
+                     ("jobcenter", "запрет Jobcenter"),
+                     ("not_berlin", "не из Берлина"))
         ka_rej = [f"{label} {int(ka.get(k) or 0)}"
                   for k, label in ka_labels if int(ka.get(k) or 0)]
         ka_txt = (f"Kleinanzeigen: карточек {int(ka.get('cards') or 0)}, "
@@ -3353,8 +3423,8 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
             ka_txt += f"\n  описаний проверено: {int(ka['detail_checked'])}"
         fs = st.get("filter_stats") or {}
         counts = fs.get("counts") or {}
-        flt_labels = (("price", "цена"), ("size", "площадь"),
-                      ("rooms", "комнаты"), ("wg", "WG"),
+        flt_labels = (("not_berlin", "не из Берлина"), ("price", "цена"),
+                      ("size", "площадь"), ("rooms", "комнаты"), ("wg", "WG"),
                       ("keyword", "стоп-слова"), ("district", "район"),
                       ("metro", "метро"), ("wbs", "WBS"),
                       ("jobcenter", "шанс Jobcenter"), ("duplicate", "дубли"))
