@@ -48,9 +48,9 @@ jobs:
           python flatbot.py --loop &
           BOT_PID=$!
           while kill -0 "$BOT_PID" 2>/dev/null; do
-            sleep 600
+            sleep 120
             kill -0 "$BOT_PID" 2>/dev/null || break
-            git add -A state.json config.json portals.json 2>/dev/null || true
+            git add -A state.json state.backup.json config.json portals.json 2>/dev/null || true
             if ! git diff --cached --quiet; then
               git commit -q -m "state snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
               for i in 1 2 3; do
@@ -76,7 +76,7 @@ jobs:
         run: |
           git config user.name "flatbot"
           git config user.email "flatbot@users.noreply.github.com"
-          git add -A state.json config.json portals.json 2>/dev/null || true
+          git add -A state.json state.backup.json config.json portals.json 2>/dev/null || true
           if ! git diff --cached --quiet; then
             git commit -m "state $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           else
