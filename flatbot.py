@@ -143,6 +143,8 @@ HELP = (
     "/apply — готовый текст письма и список документов\n"
     "/apply 2 — то же письмо под квартиру №2 из /list\n"
     "/status — что делает бот и статус всех источников\n"
+    "/menu — кнопки: мой поиск и критерии\n"
+    "⚙️ Фильтры внизу экрана — меню: цена, площадь, комнаты, районы, метро, WBS\n"
     "/set filters.priority_districts Mitte,Friedrichshain — приоритетные районы\n"
     "/set filters.max_walk_min_to_metro 10 — отсев дальше N минут пешком до метро\n"
     "/pause, /resume\n"
@@ -1967,6 +1969,449 @@ async def cmd_apply(http, cfg, chat_id: int, st: dict, rest: str):
     await send(http, cfg, chat_id, checks)
 
 
+# ---------------------------------------------------------------- button UI
+
+DISTRICTS_UI = [
+    ("Mitte", "Митте"),
+    ("Friedrichshain", "Фридрихсхайн-Кройцберг"),
+    ("Pankow", "Панков"),
+    ("Charlottenburg", "Шарлоттенбург-Вильмерсдорф"),
+    ("Spandau", "Шпандау"),
+    ("Steglitz", "Штеглиц-Целендорф"),
+    ("Tempelhof", "Темпельхоф-Шёнеберг"),
+    ("Neukölln", "Нойкёльн"),
+    ("Treptow", "Трептов-Кёпеник"),
+    ("Marzahn", "Марцан-Хеллерсдорф"),
+    ("Lichtenberg", "Лихтенберг"),
+    ("Reinickendorf", "Райникендорф"),
+]
+
+BTN_HOME = "🏠 Мой поиск"
+BTN_FILTERS = "⚙️ Фильтры"
+BTN_LIST = "📋 Список квартир"
+BTN_APPLY = "📝 Письмо"
+BTN_STATUS = "📊 Статус"
+BTN_HELP = "❓ Помощь"
+
+MAIN_KEYBOARD = {
+    "keyboard": [
+        [{"text": BTN_HOME}, {"text": BTN_FILTERS}],
+        [{"text": BTN_LIST}, {"text": BTN_APPLY}],
+        [{"text": BTN_STATUS}, {"text": BTN_HELP}],
+    ],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
+
+UI_KEYS = {
+    "rent": "filters.max_rent_warm",
+    "smin": "filters.min_size_m2",
+    "smax": "filters.max_size_m2",
+    "rmin": "filters.min_rooms",
+    "rmax": "filters.max_rooms",
+    "metro": "filters.max_walk_min_to_metro",
+    "hh": "household_size",
+    "wbs": "wbs_level",
+    "chance": "filters.min_jobcenter_chance",
+}
+
+CHANCE_UI = [("high", "высокий"), ("medium", "средний"),
+             ("low", "низкий"), ("any", "любой")]
+
+BOT_COMMANDS = [
+    ("menu", "Меню: мой поиск и фильтры"),
+    ("list", "Список найденных квартир"),
+    ("apply", "Письмо арендодателю и документы"),
+    ("status", "Статус поиска и источников"),
+    ("limit", "Лимиты Jobcenter"),
+    ("wbs", "Требования WBS"),
+    ("now", "Проверить площадки сейчас"),
+    ("filters", "Критерии поиска"),
+    ("sources", "Источники объявлений"),
+    ("portals", "Площадки застройщиков"),
+    ("stats", "Статистика"),
+    ("pause", "Пауза"),
+    ("resume", "Продолжить поиск"),
+    ("stop", "Отписаться"),
+    ("help", "Помощь"),
+]
+
+
+def _btn(text: str, data: str) -> dict:
+    return {"text": text, "callback_data": data}
+
+
+def _kb(rows: list) -> dict:
+    return {"inline_keyboard": [r for r in rows if r]}
+
+
+def _num_out(v) -> str:
+    try:
+        return f"{float(v):g}".replace(".", ",")
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def _opt_rows(opts, cur, alias: str, suffix: str = "") -> list:
+    rows: list = []
+    pair: list = []
+    for v in opts:
+        active = cur is not None and _num_out(cur) == _num_out(v)
+        label = ("✅ " if active else "") + f"{_num_out(v)}{suffix}"
+        pair.append(_btn(label, f"f|s|{alias}|{_num_out(v)}"))
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+    return rows
+
+
+def _filter_lines(cfg: dict) -> list[str]:
+    f = cfg.get("filters") or {}
+    price = f.get("max_rent_warm") or 0
+    smin = f.get("min_size_m2") or 0
+    smax = f.get("max_size_m2") or 0
+    rmin = f.get("min_rooms") or 0
+    rmax = f.get("max_rooms") or 0
+    if rmin and rmax:
+        rooms = (_num_out(rmin) if float(rmin) == float(rmax)
+                 else f"{_num_out(rmin)}–{_num_out(rmax)}")
+    elif rmax:
+        rooms = f"до {_num_out(rmax)}"
+    elif rmin:
+        rooms = f"от {_num_out(rmin)}"
+    else:
+        rooms = "любое количество"
+    dists = [str(d) for d in (f.get("districts") or []) if str(d).strip()]
+    if dists:
+        labels = {k: label for k, label in DISTRICTS_UI}
+        dist_txt = ", ".join(labels.get(d, d) for d in dists)
+    else:
+        dist_txt = "весь Берлин"
+    walk = int(f.get("max_walk_min_to_metro") or 0)
+    chance = str(f.get("min_jobcenter_chance") or "any").lower()
+    chance_txt = dict(CHANCE_UI).get(chance, chance)
+    h = int(cfg.get("household_size") or 1)
+    lvl = int(cfg.get("wbs_level") or 100)
+    if smin and smax:
+        size_txt = f"{_num_out(smin)}–{_num_out(smax)} м²"
+    elif smax:
+        size_txt = f"до {_num_out(smax)} м²"
+    elif smin:
+        size_txt = f"от {_num_out(smin)} м²"
+    else:
+        size_txt = "любая"
+    lines = [
+        f"💶 Цена: до {price} € тёплыми" if price else "💶 Цена: без ограничения",
+        f"📐 Площадь: {size_txt}",
+        f"🚪 Комнаты: {rooms}",
+        f"🗺 Районы: {html.escape(dist_txt)}",
+        (f"🚇 До метро: до {walk} мин пешком" if walk
+         else "🚇 До метро: без ограничения"),
+        f"🏛 Шанс Jobcenter: {chance_txt}",
+        f"👤 Профиль: {h} чел., WBS {lvl}",
+    ]
+    return lines
+
+
+def _search_text(cfg: dict, st: dict) -> str:
+    lines = [
+        "🏠 <b>Мой поиск</b>",
+        f"Состояние: {'⏸ пауза' if st.get('paused') else '▶️ идёт поиск'}",
+        "",
+    ] + _filter_lines(cfg)
+    prio = [str(d) for d in ((cfg.get("filters") or {}).get("priority_districts") or []) if str(d).strip()]
+    if prio:
+        lines.append("⭐ Приоритетные: " + html.escape(", ".join(prio)))
+    lines.append("")
+    lines.append("Нажми «⚙️ Изменить критерии», чтобы выбрать цену, площадь, комнаты, районы и метро.")
+    return "\n".join(lines)
+
+
+def _home_kb(st: dict) -> dict:
+    pause = "▶️ Возобновить поиск" if st.get("paused") else "⏸ Поставить на паузу"
+    return _kb([
+        [_btn(pause, "f|pause")],
+        [_btn("⚙️ Изменить критерии", "f|filters")],
+        [_btn("📋 Список квартир", "f|list"), _btn("📝 Письмо", "f|apply")],
+        [_btn("📊 Статус", "f|status")],
+    ])
+
+
+def _filters_menu(cfg: dict):
+    text = ("⚙️ <b>Критерии поиска</b>\n\n" + "\n".join(_filter_lines(cfg))
+            + "\n\nВыбери раздел — значение сохраняется сразу.")
+    kb = _kb([
+        [_btn("💶 Цена", "f|price"), _btn("📐 Площадь", "f|size")],
+        [_btn("🚪 Комнаты", "f|rooms"), _btn("🗺 Районы", "f|dist")],
+        [_btn("🚇 До метро", "f|metro"), _btn("🏛 Jobcenter", "f|chance")],
+        [_btn("👤 Профиль (чел., WBS)", "f|profile")],
+        [_btn("🏠 Мой поиск", "f|home")],
+    ])
+    return text, kb
+
+
+def _price_menu(cfg: dict):
+    cur = int((cfg.get("filters") or {}).get("max_rent_warm") or 0)
+    rows = _opt_rows([400, 450, 500, 550, 600, 650, 700, 750, 800, 900, 1000],
+                     cur, "rent", " €")
+    rows.append([_btn("🔙 Назад", "f|filters"), _btn("🏠 Мой поиск", "f|home")])
+    text = ("💶 <b>Максимальная цена</b>\n"
+            "Тёплая аренда (с отоплением), € в месяц.\n"
+            f"Сейчас: {'до ' + str(cur) + ' €' if cur else 'без ограничения'}.\n"
+            "Выбери вариант:")
+    return text, _kb(rows)
+
+
+def _size_menu(cfg: dict):
+    f = cfg.get("filters") or {}
+    smin = f.get("min_size_m2") or 0
+    smax = f.get("max_size_m2") or 0
+    rows = [
+        [_btn(f"Минимум: {_num_out(smin)} м²" if smin else "Минимум: не задан",
+              "f|sizemin")],
+        [_btn(f"Максимум: {_num_out(smax)} м²" if smax else "Максимум: не задан",
+              "f|sizemax")],
+        [_btn("🔙 Назад", "f|filters"), _btn("🏠 Мой поиск", "f|home")],
+    ]
+    text = ("📐 <b>Площадь квартиры</b>\n"
+            f"Сейчас: {_num_out(smin) if smin else '0'}–{_num_out(smax) if smax else '∞'} м²\n"
+            "Выбери, что изменить:")
+    return text, _kb(rows)
+
+
+def _smin_menu(cfg: dict):
+    cur = (cfg.get("filters") or {}).get("min_size_m2") or 0
+    rows = _opt_rows([15, 20, 25, 30, 35, 40], cur, "smin", " м²")
+    rows.append([_btn("🔙 Назад", "f|size"), _btn("🏠 Мой поиск", "f|home")])
+    return "📐 <b>Минимальная площадь</b>\nВыбери вариант:", _kb(rows)
+
+
+def _smax_menu(cfg: dict):
+    cur = (cfg.get("filters") or {}).get("max_size_m2") or 0
+    rows = _opt_rows([30, 35, 40, 45, 50, 55, 60, 70, 80], cur, "smax", " м²")
+    rows.append([_btn("🔙 Назад", "f|size"), _btn("🏠 Мой поиск", "f|home")])
+    return "📐 <b>Максимальная площадь</b>\nВыбери вариант:", _kb(rows)
+
+
+ROOM_PRESETS = [(1, 1, "1 комната"), (1, 2, "до 2 комнат"),
+                (1, 3, "до 3 комнат"), (2, 3, "2–3 комнаты"),
+                (0, 0, "без ограничений")]
+
+
+def _rooms_menu(cfg: dict):
+    f = cfg.get("filters") or {}
+    cur = (float(f.get("min_rooms") or 0), float(f.get("max_rooms") or 0))
+    rows = []
+    for a, b, label in ROOM_PRESETS:
+        act = cur == (float(a), float(b))
+        rows.append([_btn(("✅ " if act else "") + label, f"f|rooms|{a}|{b}")])
+    rows.append([_btn("🔙 Назад", "f|filters"), _btn("🏠 Мой поиск", "f|home")])
+    return "🚪 <b>Количество комнат</b>\nВыбери вариант:", _kb(rows)
+
+
+def _dist_menu(cfg: dict):
+    sel = [str(x) for x in ((cfg.get("filters") or {}).get("districts") or [])]
+    rows = []
+    for kw, label in DISTRICTS_UI:
+        act = kw in sel
+        rows.append([_btn(("✅ " if act else "▫️ ") + label, f"f|d|{kw}")])
+    rows.append([_btn("🌐 Весь Берлин (сбросить)", "f|distclear")])
+    rows.append([_btn("🔙 Назад", "f|filters"), _btn("🏠 Мой поиск", "f|home")])
+    text = ("🗺 <b>Районы Берлина</b>\n"
+            "Нажми на район, чтобы выбрать или убрать. Можно выбрать несколько.\n"
+            "Пусто = весь Берлин.")
+    return text, _kb(rows)
+
+
+def _metro_menu(cfg: dict):
+    cur = int((cfg.get("filters") or {}).get("max_walk_min_to_metro") or 0)
+    rows: list = []
+    pair: list = []
+    for v in (0, 5, 10, 15, 20, 30):
+        label = "Без ограничения" if v == 0 else f"до {v} мин"
+        label = ("✅ " if cur == v else "") + label
+        pair.append(_btn(label, f"f|s|metro|{v}"))
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+    rows.append([_btn("🔙 Назад", "f|filters"), _btn("🏠 Мой поиск", "f|home")])
+    text = ("🚇 <b>Время до метро</b>\n"
+            "Сколько минут пешком до U/S-Bahn допустимо.\n"
+            "«Без ограничения» = не учитывать.")
+    return text, _kb(rows)
+
+
+def _chance_menu(cfg: dict):
+    cur = str((cfg.get("filters") or {}).get("min_jobcenter_chance") or "any").lower()
+    rows = [[_btn(("✅ " if cur == v else "") + f"Шанс {label}",
+                  f"f|s|chance|{v}")] for v, label in CHANCE_UI]
+    rows.append([_btn("🔙 Назад", "f|filters"), _btn("🏠 Мой поиск", "f|home")])
+    return "🏛 <b>Минимальный шанс одобрения Jobcenter</b>\nВыбери порог:", _kb(rows)
+
+
+def _profile_menu(cfg: dict):
+    h = int(cfg.get("household_size") or 1)
+    lvl = int(cfg.get("wbs_level") or 100)
+    rows = [
+        [_btn(f"👤 Человек в семье: {h}", "f|profilehh")],
+        [_btn(f"📄 Уровень WBS: {lvl}", "f|profilewbs")],
+        [_btn("🔙 Назад", "f|filters"), _btn("🏠 Мой поиск", "f|home")],
+    ]
+    text = (f"👤 <b>Профиль</b>\nСейчас: {h} чел., WBS {lvl}\n"
+            "Выбери раздел:")
+    return text, _kb(rows)
+
+
+def _profile_hh_menu(cfg: dict):
+    cur = int(cfg.get("household_size") or 1)
+    rows = [[_btn(("✅ " if cur == v else "") + f"{v} чел.",
+                  f"f|s|hh|{v}")] for v in (1, 2, 3, 4, 5)]
+    rows.append([_btn("🔙 Назад", "f|profile"), _btn("🏠 Мой поиск", "f|home")])
+    return "👤 <b>Сколько человек в семье</b>\nВыбери вариант:", _kb(rows)
+
+
+def _profile_wbs_menu(cfg: dict):
+    cur = int(cfg.get("wbs_level") or 100)
+    rows = [[_btn(("✅ " if cur == v else "") + f"WBS {v}",
+                  f"f|s|wbs|{v}")] for v in (100, 140, 160, 180, 220)]
+    rows.append([_btn("🔙 Назад", "f|profile"), _btn("🏠 Мой поиск", "f|home")])
+    return "📄 <b>Уровень WBS</b>\nВыбери вариант:", _kb(rows)
+
+
+MENU_BUILDERS = {
+    "price": _price_menu,
+    "size": _size_menu,
+    "sizemin": _smin_menu,
+    "sizemax": _smax_menu,
+    "rooms": _rooms_menu,
+    "dist": _dist_menu,
+    "metro": _metro_menu,
+    "chance": _chance_menu,
+    "profile": _profile_menu,
+    "profilehh": _profile_hh_menu,
+    "profilewbs": _profile_wbs_menu,
+}
+
+MENU_AFTER_SET = {
+    "rent": _price_menu,
+    "smin": _smin_menu,
+    "smax": _smax_menu,
+    "metro": _metro_menu,
+    "chance": _chance_menu,
+    "hh": _profile_hh_menu,
+    "wbs": _profile_wbs_menu,
+}
+
+
+async def _show_menu(http, cfg, chat_id: int, text: str, kb: dict | None = None,
+                     message_id: int | None = None):
+    params = dict(chat_id=chat_id, text=text, parse_mode="HTML",
+                  disable_web_page_preview=True)
+    if kb is not None:
+        params["reply_markup"] = kb
+    if message_id:
+        try:
+            await tg_call(http, cfg["bot_token"], "editMessageText",
+                          message_id=message_id, **params)
+            return
+        except Exception as exc:
+            if "not modified" in str(exc).lower():
+                return
+    try:
+        await tg_call(http, cfg["bot_token"], "sendMessage", **params)
+    except Exception as exc:
+        log.warning("menu send failed: %s", exc)
+
+
+async def register_commands(http, cfg):
+    try:
+        await tg_call(http, cfg["bot_token"], "setMyCommands",
+                      commands=[{"command": c, "description": d}
+                                for c, d in BOT_COMMANDS])
+    except Exception as exc:
+        log.info("setMyCommands failed: %s", str(exc)[:80])
+
+
+async def _handle_filter_cb(http, cfg, st, cid: int, data: str, cb: dict):
+    msg = cb.get("message") or {}
+    mid = msg.get("message_id")
+    parts = data.split("|")
+    action = parts[1] if len(parts) > 1 else ""
+    f = cfg.setdefault("filters", {})
+    if action == "home":
+        await _show_menu(http, cfg, cid, _search_text(cfg, st), _home_kb(st), mid)
+        return
+    if action == "filters":
+        text, kb = _filters_menu(cfg)
+        await _show_menu(http, cfg, cid, text, kb, mid)
+        return
+    if action == "pause":
+        st["paused"] = not bool(st.get("paused"))
+        await _show_menu(http, cfg, cid, _search_text(cfg, st), _home_kb(st), mid)
+        return
+    if action == "list":
+        await _send_catalog_page(http, cfg, st, cid, 0, 5)
+        return
+    if action == "status":
+        await cmd_status(http, cfg, cid, st)
+        return
+    if action == "apply":
+        await cmd_apply(http, cfg, cid, st, "")
+        return
+    if action == "s" and len(parts) >= 4:
+        alias = parts[2]
+        raw = "|".join(parts[3:])
+        key = UI_KEYS.get(alias)
+        kind = SETTABLE.get(key) if key else None
+        if key and kind:
+            try:
+                set_path(cfg, key, coerce(raw, kind))
+                save_config(cfg)
+            except Exception as exc:
+                log.warning("menu set %s: %s", key, exc)
+        builder = MENU_AFTER_SET.get(alias)
+        if builder:
+            text, kb = builder(cfg)
+            await _show_menu(http, cfg, cid, text, kb, mid)
+        return
+    if action == "rooms" and len(parts) >= 4:
+        try:
+            set_path(cfg, "filters.min_rooms", coerce(parts[2], float))
+            set_path(cfg, "filters.max_rooms", coerce(parts[3], float))
+            save_config(cfg)
+        except Exception as exc:
+            log.warning("menu rooms: %s", exc)
+        text, kb = _rooms_menu(cfg)
+        await _show_menu(http, cfg, cid, text, kb, mid)
+        return
+    if action == "d" and len(parts) >= 3:
+        kw = parts[2]
+        cur = [str(x) for x in (f.get("districts") or []) if str(x).strip()]
+        if kw in cur:
+            cur.remove(kw)
+        else:
+            cur.append(kw)
+        f["districts"] = cur
+        save_config(cfg)
+        text, kb = _dist_menu(cfg)
+        await _show_menu(http, cfg, cid, text, kb, mid)
+        return
+    if action == "distclear":
+        f["districts"] = []
+        save_config(cfg)
+        text, kb = _dist_menu(cfg)
+        await _show_menu(http, cfg, cid, text, kb, mid)
+        return
+    builder = MENU_BUILDERS.get(action)
+    if builder:
+        text, kb = builder(cfg)
+        await _show_menu(http, cfg, cid, text, kb, mid)
+
+
 async def _handle_callback(http, cfg, st, cb: dict):
     cid = ((cb.get("message") or {}).get("chat") or {}).get("id")
     data = str(cb.get("data") or "")
@@ -1976,6 +2421,9 @@ async def _handle_callback(http, cfg, st, cb: dict):
     except Exception:
         pass
     if cid is None:
+        return
+    if data.startswith("f|"):
+        await _handle_filter_cb(http, cfg, st, cid, data, cb)
         return
     if data.startswith("hide|"):
         key = data[5:]
@@ -2012,6 +2460,25 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
         return False
     chat_id = msg["chat"]["id"]
     text = (msg.get("text") or "").strip()
+    if text == BTN_HOME:
+        await _show_menu(http, cfg, chat_id, _search_text(cfg, st), _home_kb(st))
+        return False
+    if text == BTN_FILTERS:
+        t, kb = _filters_menu(cfg)
+        await _show_menu(http, cfg, chat_id, t, kb)
+        return False
+    if text == BTN_LIST:
+        await cmd_list(http, cfg, chat_id, st, "")
+        return False
+    if text == BTN_APPLY:
+        await cmd_apply(http, cfg, chat_id, st, "")
+        return False
+    if text == BTN_STATUS:
+        await cmd_status(http, cfg, chat_id, st)
+        return False
+    if text == BTN_HELP:
+        await send(http, cfg, chat_id, HELP, reply_markup=MAIN_KEYBOARD)
+        return False
     if not text.startswith("/"):
         return False
     cmd, _, rest = text.partition(" ")
@@ -2023,7 +2490,14 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
             st["subs"].append(chat_id)
         await send(http, cfg, chat_id,
                    "Подписал. Бот работает постоянно и отвечает за несколько секунд.\n"
-                   "Новые квартиры приходят сюда автоматически.\n\n" + HELP)
+                   "Новые квартиры приходят сюда автоматически.\n"
+                   "Кнопки внизу экрана: «⚙️ Фильтры» — выбрать цену, площадь, комнаты, "
+                   "районы и метро; «🏠 Мой поиск» — сводка и пауза.\n\n" + HELP,
+                   reply_markup=MAIN_KEYBOARD)
+    elif cmd == "/menu":
+        await _show_menu(http, cfg, chat_id, _search_text(cfg, st), _home_kb(st))
+        await send(http, cfg, chat_id, "Кнопки меню включены.",
+                   reply_markup=MAIN_KEYBOARD)
     elif cmd == "/stop":
         st["subs"] = [c for c in st["subs"] if c != chat_id]
         await send(http, cfg, chat_id, "Отписал. Вернёшься — /start.")
@@ -2047,8 +2521,8 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
     elif cmd == "/status":
         await cmd_status(http, cfg, chat_id, st)
     elif cmd == "/filters":
-        await send(http, cfg, chat_id, "<pre>" + html.escape(
-            json.dumps(cfg["filters"], indent=2, ensure_ascii=False)) + "</pre>")
+        t, kb = _filters_menu(cfg)
+        await _show_menu(http, cfg, chat_id, t, kb)
     elif cmd == "/sources":
         await send(http, cfg, chat_id, "<pre>" + html.escape(
             json.dumps(cfg["sources"], indent=2, ensure_ascii=False)) + "</pre>")
@@ -2113,7 +2587,7 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
     elif cmd == "/set":
         await cmd_set(http, cfg, chat_id, rest)
     else:
-        await send(http, cfg, chat_id, HELP)
+        await send(http, cfg, chat_id, HELP, reply_markup=MAIN_KEYBOARD)
     return force
 
 
@@ -2156,6 +2630,7 @@ async def one_pass():
     dl = portals.Deadline(RUN_BUDGET_SEC)
     async with httpx.AsyncClient(follow_redirects=True,
                                  timeout=httpx.Timeout(REQUEST_TIMEOUT)) as http:
+        await register_commands(http, cfg)
         force = await poll_updates(http, cfg, st)
         changed = portals.apply_toggles(st)
         if changed:
@@ -2185,6 +2660,7 @@ async def loop_mode():
     rerun = False
     async with httpx.AsyncClient(follow_redirects=True,
                                  timeout=httpx.Timeout(REQUEST_TIMEOUT)) as http:
+        await register_commands(http, cfg)
         while time.time() - started < LOOP_MAX_SEC:
             before = (st.get("offset"), tuple(st.get("subs") or []),
                       bool(st.get("paused")), len(st.get("listings") or {}),
