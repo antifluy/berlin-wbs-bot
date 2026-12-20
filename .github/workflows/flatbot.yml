@@ -2,7 +2,10 @@ name: flatbot
 
 on:
   schedule:
-    - cron: "7 * * * *"
+    # Every 10 minutes: GitHub keeps one running and one pending run in the
+    # flatbot concurrency group, so a fresh run starts right after the current
+    # one ends instead of waiting for the next hourly cron.
+    - cron: "*/10 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -39,7 +42,34 @@ jobs:
           PYTHONUNBUFFERED: "1"
           PORTAL_PW: "1"
           LOOP_MAX_SEC: "19500"
-        run: python flatbot.py --loop
+        run: |
+          git config user.name "flatbot"
+          git config user.email "flatbot@users.noreply.github.com"
+          python flatbot.py --loop &
+          BOT_PID=$!
+          while kill -0 "$BOT_PID" 2>/dev/null; do
+            sleep 600
+            kill -0 "$BOT_PID" 2>/dev/null || break
+            git add -A state.json config.json portals.json 2>/dev/null || true
+            if ! git diff --cached --quiet; then
+              git commit -q -m "state snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
+              for i in 1 2 3; do
+                if git pull --rebase --autostash -q origin "${GITHUB_REF_NAME}" && git push -q; then
+                  break
+                fi
+                git rebase --abort 2>/dev/null || true
+                sleep 3
+              done
+            fi
+          done
+          wait "$BOT_PID"
+
+      - name: alert on failure
+        if: failure()
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |
+          python flatbot.py --alert "⚠️ Задание flatbot завершилось с ошибкой. Проверь Actions → flatbot." || true
 
       - name: persist state
         if: always()
