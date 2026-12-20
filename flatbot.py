@@ -127,8 +127,8 @@ SETTABLE = {
 
 HELP = (
     "Команды:\n"
-    "/filters — текущие фильтры\n"
-    "/set filters.max_rent_warm 1200 — поменять значение\n"
+    "/filters — текущие фильтры (у каждого подписчика свои)\n"
+    "/set filters.max_rent_warm 650 — поменять значение (только у тебя)\n"
     "/set filters.districts Mitte,Kreuzberg — районы (пусто = весь Берлин)\n"
     "/set filters.exclude_keywords WG-Zimmer,Tauschwohnung\n"
     "/sources — какие источники включены\n"
@@ -235,6 +235,8 @@ def load_state() -> dict:
     st.setdefault("geo_cache", {})
     st.setdefault("alerts", {})
     st.setdefault("hidden", {})
+    st.setdefault("users", {})
+    st.setdefault("hidden_by_user", {})
     st.setdefault("source_stats", {})
     st.setdefault("day_stats", {})
     st.setdefault("daily_summary_day", "")
@@ -251,6 +253,10 @@ def load_state() -> dict:
         st["alerts"] = {}
     if not isinstance(st["hidden"], dict):
         st["hidden"] = {}
+    if not isinstance(st["users"], dict):
+        st["users"] = {}
+    if not isinstance(st["hidden_by_user"], dict):
+        st["hidden_by_user"] = {}
     if not isinstance(st["source_stats"], dict):
         st["source_stats"] = {}
     if not isinstance(st["day_stats"], dict):
@@ -1152,13 +1158,33 @@ def _priority_of(obj, cfg: dict | None) -> bool:
     return any(_fold(n) in loc for n in names)
 
 
-def _catalog_rows(st: dict, limit: int, cfg: dict | None = None) -> list[dict]:
+def _catalog_rows(st: dict, limit: int, cfg: dict | None = None,
+                  chat_id=None) -> list[dict]:
     all_rows = st.get("listings") or {}
     rows = [r for r in all_rows.values()
             if isinstance(r, dict) and not r.get("removed")]
+    if chat_id is not None:
+        legacy = st.get("hidden") or {}
+        mine = (st.get("hidden_by_user") or {}).get(str(chat_id)) or {}
+        rows = [r for r in rows
+                if r.get("key") not in legacy and r.get("key") not in mine]
     rows.sort(key=lambda r: ((_priority_of(r, cfg)), r.get("ts") or 0),
               reverse=True)
     return rows[:limit]
+
+
+def _user_catalog(st: dict, cfg: dict, chat_id, limit: int = 10000) -> list[dict]:
+    """Listings that match this user's own filters and are not hidden by them."""
+    ucfg = user_cfg(st, cfg, chat_id)
+    rows = _catalog_rows(st, 100000, ucfg, chat_id)
+    out: list[dict] = []
+    for r in rows:
+        ads = _to_ads([r])
+        if ads and matches(ads[0], ucfg.get("filters") or {}, ucfg):
+            out.append(r)
+            if len(out) >= limit:
+                break
+    return out
 
 
 def _catalog_chunks(cfg: dict, rows: list[dict], head: str) -> list[tuple[str, list[str]]]:
@@ -1187,15 +1213,16 @@ def _catalog_chunks(cfg: dict, rows: list[dict], head: str) -> list[tuple[str, l
 async def _send_catalog_page(http, cfg, st, chat_id: int, offset: int,
                              limit: int, head: str | None = None,
                              allow_more: bool = True) -> int:
-    all_rows = _catalog_rows(st, 10000, cfg)
+    ucfg = user_cfg(st, cfg, chat_id)
+    all_rows = _user_catalog(st, ucfg, chat_id)
     page = all_rows[offset:offset + limit]
     if not page:
         await send(http, cfg, chat_id, "Больше квартир в списке нет.")
         return 0
     if head is None:
-        head = (f"Найдено под фильтры: {len(all_rows)}. "
+        head = (f"Найдено под твои фильтры: {len(all_rows)}. "
                 f"Показываю {offset + 1}–{offset + len(page)}.")
-    chunks = _catalog_chunks(cfg, page, head)
+    chunks = _catalog_chunks(ucfg, page, head)
     total = len(all_rows)
     for idx, (text, keys) in enumerate(chunks):
         nxt = None
@@ -1207,23 +1234,22 @@ async def _send_catalog_page(http, cfg, st, chat_id: int, offset: int,
 
 
 async def send_digest(http, cfg, st) -> int:
-    """Send the found-flat list to subscribers once after the first full scan."""
-    all_rows = [r for r in (st.get("listings") or {}).values()
-                if isinstance(r, dict) and not r.get("removed")]
-    rows = _catalog_rows(st, 50, cfg)
-    if not rows:
-        st["ibw_digest_sent"] = True
-        return 0
-    head = (f"Первый полный скан завершён. Под фильтры подходит: {len(all_rows)}. "
-            f"Показываю последние {len(rows)}.")
-    chunks = _catalog_chunks(cfg, rows, head)
+    """Send the found-flat list to each subscriber once after the first scan."""
+    st["ibw_digest_sent"] = True
     n = 0
     for chat_id in list(st.get("subs") or []):
+        ucfg = user_cfg(st, cfg, chat_id)
+        all_rows = _user_catalog(st, ucfg, chat_id)
+        if not all_rows:
+            continue
+        rows = all_rows[:50]
+        head = (f"Первый полный скан завершён. Под твои фильтры подходит: "
+                f"{len(all_rows)}. Показываю последние {len(rows)}.")
+        chunks = _catalog_chunks(ucfg, rows, head)
         for text, keys in chunks:
             await send(http, cfg, chat_id, text, reply_markup=_page_keyboard(keys))
             await asyncio.sleep(0.4)
             n += 1
-    st["ibw_digest_sent"] = True
     return n
 
 
@@ -1246,39 +1272,39 @@ async def maybe_send_daily(http, cfg, st) -> int:
     if not subs:
         return 0
     ds = (st.get("day_stats") or {}).get(day) or {}
-    active = _catalog_rows(st, 10000, cfg)
-    lines = [
-        f"📊 <b>Итог дня</b> ({now.strftime('%d.%m')})",
-        f"Новых квартир: {int(ds.get('new') or 0)}",
-        f"Подешевели: {int(ds.get('price_down') or 0)}",
-        f"Снято с сайта: {int(ds.get('removed') or 0)}",
-        f"Сейчас в базе под фильтры: {len(active)}",
-    ]
     start_ts = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-    fresh = sorted([r for r in active if (r.get("ts") or 0) >= start_ts],
-                   key=lambda r: r.get("ts") or 0, reverse=True)[:3]
-    if fresh:
-        lines.append("")
-        lines.append("Последние новые:")
-        for r in fresh:
-            bits = []
-            if r.get("price"):
-                bits.append(f"{r['price']} €")
-            if r.get("size"):
-                bits.append(f"{_num_fmt(float(r['size']))} м²")
-            if r.get("district"):
-                bits.append(str(r["district"]))
-            head = " · ".join(bits)
-            title = str(r.get("title") or "")[:80]
-            link = html.escape(str(r.get("url") or ""), quote=True)
-            row = f'• <a href="{link}">{html.escape(title)}</a>'
-            if head:
-                row += f" — {html.escape(head)}"
-            lines.append(row)
-    text = "\n".join(lines)
     n = 0
     for chat_id in subs:
-        await send(http, cfg, chat_id, text)
+        ucfg = user_cfg(st, cfg, chat_id)
+        active = _user_catalog(st, ucfg, chat_id)
+        lines = [
+            f"📊 <b>Итог дня</b> ({now.strftime('%d.%m')})",
+            f"Новых квартир: {int(ds.get('new') or 0)}",
+            f"Подешевели: {int(ds.get('price_down') or 0)}",
+            f"Снято с сайта: {int(ds.get('removed') or 0)}",
+            f"Сейчас в базе под твои фильтры: {len(active)}",
+        ]
+        fresh = sorted([r for r in active if (r.get("ts") or 0) >= start_ts],
+                       key=lambda r: r.get("ts") or 0, reverse=True)[:3]
+        if fresh:
+            lines.append("")
+            lines.append("Последние новые:")
+            for r in fresh:
+                bits = []
+                if r.get("price"):
+                    bits.append(f"{r['price']} €")
+                if r.get("size"):
+                    bits.append(f"{_num_fmt(float(r['size']))} м²")
+                if r.get("district"):
+                    bits.append(str(r["district"]))
+                head = " · ".join(bits)
+                title = str(r.get("title") or "")[:80]
+                link = html.escape(str(r.get("url") or ""), quote=True)
+                row = f'• <a href="{link}">{html.escape(title)}</a>'
+                if head:
+                    row += f" — {html.escape(head)}"
+                lines.append(row)
+        await send(http, cfg, chat_id, "\n".join(lines))
         await asyncio.sleep(0.4)
         n += 1
     log.info("daily summary for %s sent to %d chat(s)", day, n)
@@ -1475,6 +1501,94 @@ def _fp_key(ad: Ad) -> str:
     return f"fp:{dev}:{street}:{round(float(ad.size), 1)}:{int(ad.price)}"
 
 
+PER_USER_KEYS = {
+    k for k in SETTABLE
+    if k.startswith("filters.") or k in ("household_size", "wbs_level",
+                                         "daily_summary_hour")
+}
+
+
+def user_cfg(st: dict, cfg: dict, chat_id) -> dict:
+    """Global config with this user's personal overrides on top."""
+    users = st.get("users") if isinstance(st, dict) else None
+    u = (users or {}).get(str(chat_id)) if chat_id is not None else None
+    if not isinstance(u, dict):
+        u = {}
+    out = dict(cfg)
+    for k in ("household_size", "wbs_level", "daily_summary_hour"):
+        if k in u:
+            out[k] = u[k]
+    f = dict(cfg.get("filters") or {})
+    uf = u.get("filters")
+    if isinstance(uf, dict):
+        f.update(uf)
+    out["filters"] = f
+    return out
+
+
+def save_user_value(st: dict, chat_id, cfg: dict, key: str, value) -> None:
+    """Store a personal setting in state and keep the passed user cfg in sync."""
+    users = st.setdefault("users", {})
+    u = users.setdefault(str(chat_id), {})
+    if key.startswith("filters."):
+        f = u.setdefault("filters", {})
+        f[key.split(".", 1)[1]] = value
+    else:
+        u[key] = value
+    set_path(cfg, key, value)
+
+
+def user_paused(st: dict, chat_id) -> bool:
+    u = (st.get("users") or {}).get(str(chat_id))
+    if isinstance(u, dict) and "paused" in u:
+        return bool(u.get("paused"))
+    return bool(st.get("paused"))
+
+
+def set_user_paused(st: dict, chat_id, flag: bool) -> None:
+    users = st.setdefault("users", {})
+    users.setdefault(str(chat_id), {})["paused"] = bool(flag)
+
+
+def _anyone_active(st: dict) -> bool:
+    subs = list(st.get("subs") or [])
+    if not subs:
+        return not bool(st.get("paused"))
+    return any(not user_paused(st, c) for c in subs)
+
+
+def user_hidden(st: dict, chat_id) -> dict:
+    hb = st.setdefault("hidden_by_user", {})
+    node = hb.setdefault(str(chat_id), {})
+    if not isinstance(node, dict):
+        node = {}
+        hb[str(chat_id)] = node
+    return node
+
+
+def _users_sig(st: dict) -> str:
+    raw = json.dumps({"u": st.get("users") or {},
+                      "h": st.get("hidden_by_user") or {}},
+                     sort_keys=True, ensure_ascii=False)
+    return hashlib.sha1(raw.encode()).hexdigest()
+
+
+def _recipients(st: dict, cfg: dict, ad: Ad, pre: bool = False) -> list:
+    """Subscribers whose personal filters match this ad; [None] when there
+    are no subscribers yet (listing is still stored in the catalog)."""
+    subs = list(st.get("subs") or [])
+    if not subs:
+        return [None] if matches(ad, cfg.get("filters") or {}, cfg, pre=pre) else []
+    out = []
+    for cid in subs:
+        if user_paused(st, cid):
+            continue
+        ucfg = user_cfg(st, cfg, cid)
+        if matches(ad, ucfg.get("filters") or {}, ucfg, pre=pre):
+            out.append(cid)
+    return out
+
+
 def _today_berlin() -> str:
     return datetime.now(BERLIN_TZ).strftime("%Y-%m-%d")
 
@@ -1567,10 +1681,14 @@ async def _mark_removed(http, cfg, st, name, ads, pushed, dl):
         gone += 1
         a = _to_ads([row])
         if a and pushed < MAX_PUSH_PER_RUN and gone <= REMOVE_PUSH_LIMIT:
-            pushed += 1
-            text = "🔴 <b>Снята с сайта:</b>\n\n" + render(a[0], cfg=cfg)
-            await broadcast(http, cfg, st, text)
-            await asyncio.sleep(0.3)
+            for cid in _recipients(st, cfg, a[0]):
+                if cid is None or pushed >= MAX_PUSH_PER_RUN:
+                    continue
+                pushed += 1
+                ucfg = user_cfg(st, cfg, cid)
+                text = "🔴 <b>Снята с сайта:</b>\n\n" + render(a[0], cfg=ucfg)
+                await send(http, cfg, cid, text)
+                await asyncio.sleep(0.3)
     if gone:
         log.info("portal %s: %d listing(s) removed", name, gone)
         _bump_day(st, "removed", gone)
@@ -1608,15 +1726,21 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
                     "ts": now,
                 })
                 if not silent and pushed < MAX_PUSH_PER_RUN:
-                    pushed += 1
-                    _bump_day(st, "price_down")
-                    text = (f"💶 <b>Цена снижена: {old} € → {ad.price} €</b>\n\n"
-                            + render(ad, cfg=cfg))
-                    await broadcast(http, cfg, st, text,
-                                    reply_markup=_page_keyboard([ad.key]))
-                    await asyncio.sleep(0.3)
+                    recs = [c for c in _recipients(st, cfg, ad) if c is not None]
+                    if recs:
+                        _bump_day(st, "price_down")
+                    for cid in recs:
+                        if pushed >= MAX_PUSH_PER_RUN:
+                            break
+                        ucfg = user_cfg(st, cfg, cid)
+                        pushed += 1
+                        text = (f"💶 <b>Цена снижена: {old} € → {ad.price} €</b>\n\n"
+                                + render(ad, cfg=ucfg))
+                        await send(http, cfg, cid, text,
+                                   reply_markup=_page_keyboard([ad.key]))
+                        await asyncio.sleep(0.3)
             continue
-        if not matches(ad, filters, cfg, pre=True):
+        if not _recipients(st, cfg, ad, pre=True):
             continue
         dup_keys = ["u:" + _canon_url(ad.url)]
         fp = _fp_key(ad)
@@ -1626,7 +1750,8 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
             continue
         await _enrich_wbs(http, cfg, st, ad, dl, budget)
         await _enrich_geo(http, cfg, st, ad, dl, geo_budget)
-        if not matches(ad, filters, cfg):
+        recs = _recipients(st, cfg, ad)
+        if not recs:
             continue
         now = int(time.time())
         st["seen"][ad.key] = now
@@ -1650,13 +1775,17 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
         _bump_day(st, "new")
         if silent:
             continue
-        if pushed >= MAX_PUSH_PER_RUN:
-            log.warning("push cap reached, remainder next run")
-            return pushed, True
-        pushed += 1
-        await broadcast(http, cfg, st, render(ad, cfg=cfg),
-                        reply_markup=_page_keyboard([ad.key]))
-        await asyncio.sleep(0.3)
+        for cid in recs:
+            if cid is None:
+                continue
+            if pushed >= MAX_PUSH_PER_RUN:
+                log.warning("push cap reached, remainder next run")
+                return pushed, True
+            ucfg = user_cfg(st, cfg, cid)
+            pushed += 1
+            await send(http, cfg, cid, render(ad, cfg=ucfg),
+                       reply_markup=_page_keyboard([ad.key]))
+            await asyncio.sleep(0.3)
     return pushed, False
 
 
@@ -1764,7 +1893,7 @@ async def run_cycle(http, cfg, st, dl) -> int:
 
 # ---------------------------------------------------------------- commands
 
-async def cmd_set(http, cfg, chat_id: int, rest: str):
+async def cmd_set(http, cfg, chat_id: int, rest: str, st: dict | None = None):
     parts = rest.split(None, 1)
     if len(parts) != 2:
         await send(http, cfg, chat_id, "Формат: /set filters.max_rent_warm 1200")
@@ -1779,6 +1908,11 @@ async def cmd_set(http, cfg, chat_id: int, rest: str):
     except Exception as exc:
         await send(http, cfg, chat_id, f"Не понял значение: {exc}")
         return
+    if st is not None and key in PER_USER_KEYS:
+        save_user_value(st, chat_id, cfg, key, value)
+        await send(http, cfg, chat_id,
+                   f"{key} = {json.dumps(value, ensure_ascii=False)} (только для тебя)")
+        return
     set_path(cfg, key, value)
     save_config(cfg)
     await send(http, cfg, chat_id, f"{key} = {json.dumps(value, ensure_ascii=False)}")
@@ -1791,9 +1925,9 @@ async def cmd_list(http, cfg, chat_id: int, st: dict, rest: str):
         limit = 5
     limit = max(1, min(limit, 20))
     prune_disabled_sources(st, cfg)
-    if not _catalog_rows(st, 1, cfg):
+    if not _user_catalog(st, cfg, chat_id, 1):
         await send(http, cfg, chat_id,
-                   "Пока пусто: бот ещё не нашёл квартир под фильтры.")
+                   "Пока пусто: бот ещё не нашёл квартир под твои фильтры.")
         return
     await _send_catalog_page(http, cfg, st, chat_id, 0, limit)
 
@@ -1852,13 +1986,14 @@ async def cmd_status(http, cfg, chat_id: int, st: dict):
     when = (time.strftime("%d.%m %H:%M UTC", time.gmtime(last))
             if last else "ещё не было")
     ago = _fmt_age(now - last) + " назад" if last else "—"
-    active = _catalog_rows(st, 10000, cfg)
+    active = _user_catalog(st, cfg, chat_id)
+    my_hidden = len(user_hidden(st, chat_id)) + len(st.get("hidden") or {})
     lines = [
         f"Цикл: {when} ({ago})",
         f"Берлин сейчас: {datetime.now(BERLIN_TZ).strftime('%d.%m %H:%M')}",
-        f"Состояние: {'пауза' if st.get('paused') else 'работает'}",
-        f"Подписчиков: {len(st.get('subs') or [])} · в каталоге: {len(active)} · "
-        f"всего в базе: {_real_seen_count(st)} · скрыто: {len(st.get('hidden') or {})}",
+        f"Состояние: {'пауза' if user_paused(st, chat_id) else 'работает'}",
+        f"Подписчиков: {len(st.get('subs') or [])} · под твои фильтры: {len(active)} · "
+        f"всего в базе: {_real_seen_count(st)} · скрыто тобой: {my_hidden}",
     ]
     sources = cfg.get("sources") or {}
     enabled = [n for n, on in sources.items() if on]
@@ -1911,7 +2046,7 @@ async def cmd_apply(http, cfg, chat_id: int, st: dict, rest: str):
             n = int(raw)
         except ValueError:
             n = 0
-        rows = _catalog_rows(st, 20, cfg)
+        rows = _user_catalog(st, cfg, chat_id, 20)
         if 1 <= n <= len(rows):
             ads = _to_ads([rows[n - 1]])
             ad = ads[0] if ads else None
@@ -2115,10 +2250,11 @@ def _filter_lines(cfg: dict) -> list[str]:
     return lines
 
 
-def _search_text(cfg: dict, st: dict) -> str:
+def _search_text(cfg: dict, st: dict, chat_id=None) -> str:
+    paused = user_paused(st, chat_id) if chat_id is not None else bool(st.get("paused"))
     lines = [
         "🏠 <b>Мой поиск</b>",
-        f"Состояние: {'⏸ пауза' if st.get('paused') else '▶️ идёт поиск'}",
+        f"Состояние: {'⏸ пауза' if paused else '▶️ идёт поиск'}",
         "",
     ] + _filter_lines(cfg)
     prio = [str(d) for d in ((cfg.get("filters") or {}).get("priority_districts") or []) if str(d).strip()]
@@ -2129,8 +2265,9 @@ def _search_text(cfg: dict, st: dict) -> str:
     return "\n".join(lines)
 
 
-def _home_kb(st: dict) -> dict:
-    pause = "▶️ Возобновить поиск" if st.get("paused") else "⏸ Поставить на паузу"
+def _home_kb(st: dict, chat_id=None) -> dict:
+    paused = user_paused(st, chat_id) if chat_id is not None else bool(st.get("paused"))
+    pause = "▶️ Возобновить поиск" if paused else "⏸ Поставить на паузу"
     return _kb([
         [_btn(pause, "f|pause")],
         [_btn("⚙️ Изменить критерии", "f|filters")],
@@ -2341,26 +2478,27 @@ async def _handle_filter_cb(http, cfg, st, cid: int, data: str, cb: dict):
     mid = msg.get("message_id")
     parts = data.split("|")
     action = parts[1] if len(parts) > 1 else ""
-    f = cfg.setdefault("filters", {})
+    ucfg = user_cfg(st, cfg, cid)
+    f = ucfg.setdefault("filters", {})
     if action == "home":
-        await _show_menu(http, cfg, cid, _search_text(cfg, st), _home_kb(st), mid)
+        await _show_menu(http, ucfg, cid, _search_text(ucfg, st, cid), _home_kb(st, cid), mid)
         return
     if action == "filters":
-        text, kb = _filters_menu(cfg)
-        await _show_menu(http, cfg, cid, text, kb, mid)
+        text, kb = _filters_menu(ucfg)
+        await _show_menu(http, ucfg, cid, text, kb, mid)
         return
     if action == "pause":
-        st["paused"] = not bool(st.get("paused"))
-        await _show_menu(http, cfg, cid, _search_text(cfg, st), _home_kb(st), mid)
+        set_user_paused(st, cid, not user_paused(st, cid))
+        await _show_menu(http, ucfg, cid, _search_text(ucfg, st, cid), _home_kb(st, cid), mid)
         return
     if action == "list":
-        await _send_catalog_page(http, cfg, st, cid, 0, 5)
+        await _send_catalog_page(http, ucfg, st, cid, 0, 5)
         return
     if action == "status":
-        await cmd_status(http, cfg, cid, st)
+        await cmd_status(http, ucfg, cid, st)
         return
     if action == "apply":
-        await cmd_apply(http, cfg, cid, st, "")
+        await cmd_apply(http, ucfg, cid, st, "")
         return
     if action == "s" and len(parts) >= 4:
         alias = parts[2]
@@ -2369,24 +2507,22 @@ async def _handle_filter_cb(http, cfg, st, cid: int, data: str, cb: dict):
         kind = SETTABLE.get(key) if key else None
         if key and kind:
             try:
-                set_path(cfg, key, coerce(raw, kind))
-                save_config(cfg)
+                save_user_value(st, cid, ucfg, key, coerce(raw, kind))
             except Exception as exc:
                 log.warning("menu set %s: %s", key, exc)
         builder = MENU_AFTER_SET.get(alias)
         if builder:
-            text, kb = builder(cfg)
-            await _show_menu(http, cfg, cid, text, kb, mid)
+            text, kb = builder(ucfg)
+            await _show_menu(http, ucfg, cid, text, kb, mid)
         return
     if action == "rooms" and len(parts) >= 4:
         try:
-            set_path(cfg, "filters.min_rooms", coerce(parts[2], float))
-            set_path(cfg, "filters.max_rooms", coerce(parts[3], float))
-            save_config(cfg)
+            save_user_value(st, cid, ucfg, "filters.min_rooms", coerce(parts[2], float))
+            save_user_value(st, cid, ucfg, "filters.max_rooms", coerce(parts[3], float))
         except Exception as exc:
             log.warning("menu rooms: %s", exc)
-        text, kb = _rooms_menu(cfg)
-        await _show_menu(http, cfg, cid, text, kb, mid)
+        text, kb = _rooms_menu(ucfg)
+        await _show_menu(http, ucfg, cid, text, kb, mid)
         return
     if action == "d" and len(parts) >= 3:
         kw = parts[2]
@@ -2395,21 +2531,19 @@ async def _handle_filter_cb(http, cfg, st, cid: int, data: str, cb: dict):
             cur.remove(kw)
         else:
             cur.append(kw)
-        f["districts"] = cur
-        save_config(cfg)
-        text, kb = _dist_menu(cfg)
-        await _show_menu(http, cfg, cid, text, kb, mid)
+        save_user_value(st, cid, ucfg, "filters.districts", cur)
+        text, kb = _dist_menu(ucfg)
+        await _show_menu(http, ucfg, cid, text, kb, mid)
         return
     if action == "distclear":
-        f["districts"] = []
-        save_config(cfg)
-        text, kb = _dist_menu(cfg)
-        await _show_menu(http, cfg, cid, text, kb, mid)
+        save_user_value(st, cid, ucfg, "filters.districts", [])
+        text, kb = _dist_menu(ucfg)
+        await _show_menu(http, ucfg, cid, text, kb, mid)
         return
     builder = MENU_BUILDERS.get(action)
     if builder:
-        text, kb = builder(cfg)
-        await _show_menu(http, cfg, cid, text, kb, mid)
+        text, kb = builder(ucfg)
+        await _show_menu(http, ucfg, cid, text, kb, mid)
 
 
 async def _handle_callback(http, cfg, st, cb: dict):
@@ -2427,11 +2561,10 @@ async def _handle_callback(http, cfg, st, cb: dict):
         return
     if data.startswith("hide|"):
         key = data[5:]
-        row = (st.get("listings") or {}).pop(key, None)
+        row = (st.get("listings") or {}).get(key)
         if row:
             now = int(time.time())
-            st.setdefault("seen", {})[key] = now
-            st.setdefault("hidden", {})[key] = now
+            user_hidden(st, cid)[key] = now
         msg = cb.get("message") or {}
         if msg.get("message_id"):
             try:
@@ -2441,7 +2574,7 @@ async def _handle_callback(http, cfg, st, cb: dict):
             except Exception:
                 pass
         if row:
-            await send(http, cfg, cid, "🙈 Скрыто. Больше не покажу.")
+            await send(http, cfg, cid, "🙈 Скрыто для тебя. Другим подписчикам квартира ещё придёт.")
     elif data.startswith("more|"):
         try:
             off = max(0, int(data.split("|", 1)[1]))
@@ -2460,24 +2593,26 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
         return False
     chat_id = msg["chat"]["id"]
     text = (msg.get("text") or "").strip()
+    ucfg = user_cfg(st, cfg, chat_id)
     if text == BTN_HOME:
-        await _show_menu(http, cfg, chat_id, _search_text(cfg, st), _home_kb(st))
+        await _show_menu(http, ucfg, chat_id, _search_text(ucfg, st, chat_id),
+                         _home_kb(st, chat_id))
         return False
     if text == BTN_FILTERS:
-        t, kb = _filters_menu(cfg)
-        await _show_menu(http, cfg, chat_id, t, kb)
+        t, kb = _filters_menu(ucfg)
+        await _show_menu(http, ucfg, chat_id, t, kb)
         return False
     if text == BTN_LIST:
-        await cmd_list(http, cfg, chat_id, st, "")
+        await cmd_list(http, ucfg, chat_id, st, "")
         return False
     if text == BTN_APPLY:
-        await cmd_apply(http, cfg, chat_id, st, "")
+        await cmd_apply(http, ucfg, chat_id, st, "")
         return False
     if text == BTN_STATUS:
-        await cmd_status(http, cfg, chat_id, st)
+        await cmd_status(http, ucfg, chat_id, st)
         return False
     if text == BTN_HELP:
-        await send(http, cfg, chat_id, HELP, reply_markup=MAIN_KEYBOARD)
+        await send(http, ucfg, chat_id, HELP, reply_markup=MAIN_KEYBOARD)
         return False
     if not text.startswith("/"):
         return False
@@ -2488,6 +2623,7 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
     if cmd == "/start":
         if chat_id not in st["subs"]:
             st["subs"].append(chat_id)
+        st.setdefault("users", {}).setdefault(str(chat_id), {})
         await send(http, cfg, chat_id,
                    "Подписал. Бот работает постоянно и отвечает за несколько секунд.\n"
                    "Новые квартиры приходят сюда автоматически.\n"
@@ -2495,34 +2631,35 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
                    "районы и метро; «🏠 Мой поиск» — сводка и пауза.\n\n" + HELP,
                    reply_markup=MAIN_KEYBOARD)
     elif cmd == "/menu":
-        await _show_menu(http, cfg, chat_id, _search_text(cfg, st), _home_kb(st))
-        await send(http, cfg, chat_id, "Кнопки меню включены.",
+        await _show_menu(http, ucfg, chat_id, _search_text(ucfg, st, chat_id),
+                         _home_kb(st, chat_id))
+        await send(http, ucfg, chat_id, "Кнопки меню включены.",
                    reply_markup=MAIN_KEYBOARD)
     elif cmd == "/stop":
         st["subs"] = [c for c in st["subs"] if c != chat_id]
         await send(http, cfg, chat_id, "Отписал. Вернёшься — /start.")
     elif cmd == "/pause":
-        st["paused"] = True
-        await send(http, cfg, chat_id, "Пауза.")
+        set_user_paused(st, chat_id, True)
+        await send(http, ucfg, chat_id, "Пауза. Тебе новые квартиры не приходят, у других поиск идёт.")
     elif cmd == "/resume":
-        st["paused"] = False
-        await send(http, cfg, chat_id, "Погнали.")
+        set_user_paused(st, chat_id, False)
+        await send(http, ucfg, chat_id, "Погнали.")
     elif cmd == "/now":
         force = True
         await send(http, cfg, chat_id, "Проверяю сейчас.")
     elif cmd == "/list":
-        await cmd_list(http, cfg, chat_id, st, rest)
+        await cmd_list(http, ucfg, chat_id, st, rest)
     elif cmd == "/wbs":
-        await cmd_wbs(http, cfg, chat_id)
+        await cmd_wbs(http, ucfg, chat_id)
     elif cmd == "/limit":
-        await cmd_limit(http, cfg, chat_id)
+        await cmd_limit(http, ucfg, chat_id)
     elif cmd == "/apply":
-        await cmd_apply(http, cfg, chat_id, st, rest)
+        await cmd_apply(http, ucfg, chat_id, st, rest)
     elif cmd == "/status":
-        await cmd_status(http, cfg, chat_id, st)
+        await cmd_status(http, ucfg, chat_id, st)
     elif cmd == "/filters":
-        t, kb = _filters_menu(cfg)
-        await _show_menu(http, cfg, chat_id, t, kb)
+        t, kb = _filters_menu(ucfg)
+        await _show_menu(http, ucfg, chat_id, t, kb)
     elif cmd == "/sources":
         await send(http, cfg, chat_id, "<pre>" + html.escape(
             json.dumps(cfg["sources"], indent=2, ensure_ascii=False)) + "</pre>")
@@ -2585,9 +2722,9 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
                    f"площадок вкл: {len(enabled)}, ok: {ok}\n"
                    f"последний прогон: {when}")
     elif cmd == "/set":
-        await cmd_set(http, cfg, chat_id, rest)
+        await cmd_set(http, ucfg, chat_id, rest, st)
     else:
-        await send(http, cfg, chat_id, HELP, reply_markup=MAIN_KEYBOARD)
+        await send(http, ucfg, chat_id, HELP, reply_markup=MAIN_KEYBOARD)
     return force
 
 
@@ -2635,7 +2772,7 @@ async def one_pass():
         changed = portals.apply_toggles(st)
         if changed:
             log.info("portal toggles applied: %s", ", ".join(changed))
-        if force or not st.get("paused"):
+        if force or _anyone_active(st):
             await run_cycle(http, cfg, st, dl)
         else:
             log.info("paused, skipping cycle")
@@ -2664,7 +2801,7 @@ async def loop_mode():
         while time.time() - started < LOOP_MAX_SEC:
             before = (st.get("offset"), tuple(st.get("subs") or []),
                       bool(st.get("paused")), len(st.get("listings") or {}),
-                      len(st.get("hidden") or {}))
+                      len(st.get("hidden") or {}), _users_sig(st))
             try:
                 force = await poll_updates(http, cfg, st, wait=LOOP_POLL_WAIT)
             except Exception:
@@ -2674,7 +2811,7 @@ async def loop_mode():
                 rerun = True
             dirty = before != (st.get("offset"), tuple(st.get("subs") or []),
                                bool(st.get("paused")), len(st.get("listings") or {}),
-                               len(st.get("hidden") or {}))
+                               len(st.get("hidden") or {}), _users_sig(st))
             try:
                 if portals.apply_toggles(st):
                     dirty = True
@@ -2693,7 +2830,7 @@ async def loop_mode():
                     log.exception("daily summary failed")
                 dirty = True
             now = time.time()
-            if cycle_task is None and (rerun or (not st.get("paused")
+            if cycle_task is None and (rerun or (_anyone_active(st)
                                                  and now >= next_cycle)):
                 rerun = False
                 st["last_run"] = int(now)
