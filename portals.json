@@ -19,7 +19,8 @@
       "size": "",
       "rooms": "",
       "district": "",
-      "delay": 1.2
+      "delay": 1.2,
+      "wbs_default": "none"
     },
     "berlinovo": {
       "enabled": true,
@@ -89,7 +90,9 @@
         "district": "district",
         "body": "notice"
       },
-      "body_extra": ["wbs"],
+      "body_extra": [
+        "wbs"
+      ],
       "headers": {
         "X-Requested-With": "XMLHttpRequest",
         "Accept": "application/json"
@@ -196,7 +199,9 @@
         "body": "headline"
       },
       "url_tpl": "https://www.stadtundland.de/wohnungssuche/{id}",
-      "skip_flags": ["details.seniorsFriendly"],
+      "skip_flags": [
+        "details.seniorsFriendly"
+      ],
       "body_extra": [
         "address.street",
         "address.house_number",

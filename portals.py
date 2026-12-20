@@ -62,6 +62,7 @@ DEFAULTS = {
     "delay": 1.2,
     "headers": {},
     "retries": 2,
+    "wbs_default": "",
 }
 
 BASE_HEADERS = {
@@ -308,11 +309,68 @@ def _size_rooms(text) -> tuple[float | None, float | None]:
     return size, rooms
 
 
+_BEZIRK_PLZ = {
+    "Mitte": "10115 10117 10119 10178 10179 10551 10553 10555 10557 10559 "
+             "10785 10787 13347 13349 13351 13353 13355 13357 13359",
+    "Friedrichshain-Kreuzberg": "10243 10245 10247 10249 10961 10963 10965 "
+                                "10967 10969 10997 10999",
+    "Pankow": "10405 10407 10409 10435 10437 10439 13086 13088 13089 13125 "
+              "13127 13129 13156 13158 13159 13187 13189",
+    "Charlottenburg-Wilmersdorf": "10585 10587 10589 10623 10625 10627 10629 "
+                                  "10707 10709 10711 10713 10715 10717 10719 "
+                                  "10789 13627 14050 14052 14053 14055 14057 "
+                                  "14059 14193 14197 14199",
+    "Spandau": "13581 13583 13585 13587 13589 13591 13593 13595 13597 13599 "
+               "13629 14089",
+    "Steglitz-Zehlendorf": "12163 12165 12167 12169 12203 12205 12207 12209 "
+                           "12247 12249 14109 14129 14163 14165 14167 14169 "
+                           "14195",
+    "Tempelhof-Schöneberg": "10777 10779 10781 10783 10823 10825 10827 10829 "
+                            "12099 12101 12103 12105 12107 12109 12157 12159 "
+                            "12161 12277 12279 12305 12307 12309",
+    "Neukölln": "12043 12045 12047 12049 12051 12053 12055 12057 12059 12347 "
+                "12349 12351 12353 12355 12357 12359",
+    "Treptow-Köpenick": "12435 12437 12439 12459 12487 12489 12524 12526 "
+                        "12527 12555 12557 12559 12587 12589",
+    "Marzahn-Hellersdorf": "12619 12621 12623 12627 12629 12679 12681 12683 "
+                           "12685 12687 12689",
+    "Lichtenberg": "10315 10317 10318 10319 10365 10367 10369 13051 13053 "
+                   "13055 13057 13059",
+    "Reinickendorf": "13403 13405 13407 13409 13435 13437 13439 13465 13467 "
+                     "13469 13503 13505 13507 13509",
+}
+BERLIN_PLZ_BEZIRK = {plz: name for name, plzs in _BEZIRK_PLZ.items()
+                     for plz in plzs.split()}
+
+
+def bezirk_for_plz(plz: str) -> str:
+    return BERLIN_PLZ_BEZIRK.get(str(plz or "").strip(), "")
+
+
+def district_from_plz(text) -> str:
+    """PLZ -> Berlin Bezirk, e.g. "13125 Pankow"."""
+    m = re.search(r"\b(1\d{4})\b", text or "")
+    if not m:
+        return ""
+    bezirk = bezirk_for_plz(m.group(1))
+    return f"{m.group(1)} {bezirk}" if bezirk else ""
+
+
 def _district(text) -> str | None:
-    m = re.search(r"\b(1\d{4})\s+Berlin(?:\s+([A-ZÄÖÜ][\wÄÖÜäöüß-]+))?", text or "")
+    t = text or ""
+    m = re.search(r"\b(1\d{4})\s+Berlin(?:\s+([A-ZÄÖÜ][\wÄÖÜäöüß-]+))?", t)
     if m:
-        return " ".join(p for p in m.groups() if p)
-    return None
+        plz = m.group(1)
+        parts = [plz]
+        if m.group(2):
+            parts.append(m.group(2))
+        else:
+            bezirk = bezirk_for_plz(plz)
+            if bezirk:
+                parts.append(bezirk)
+        return " ".join(parts)
+    mapped = district_from_plz(t)
+    return mapped or None
 
 
 def _is_listing_href(href: str, p: dict) -> bool:
@@ -449,8 +507,21 @@ def _parse_html(name: str, text: str, page_url: str, p: dict) -> list[dict]:
             body,
         ])))
         price = _euro(_pick(card, p.get("price") or "") or "") or _euro(body)
-        district = _pick(card, p.get("district") or "") or _district(body) or "Berlin"
+        district = _pick(card, p.get("district") or "") or _district(body)
+        if not district:
+            plzs = re.findall(r"\b(\d{5})\b", body)
+            berlin_plz = any(re.match(r"^(?:1[0-3]\d{3}|14[01]\d{2})$", z)
+                             for z in plzs)
+            district = "" if plzs and not berlin_plz else "Berlin"
         street = extract_street(" ".join(filter(None, [title, district, body])))
+        wbs = ""
+        low = body.lower()
+        if re.search(r"wbs[^.|]{0,25}(nicht erforderlich|nicht nötig|\bnein\b)", low):
+            wbs = "none"
+        elif re.search(r"\bwbs\b", low):
+            wbs = "required"
+        if not wbs:
+            wbs = str(p.get("wbs_default") or "")
         out.append({
             "key": _make_key(name, href, p),
             "source": name,
@@ -463,6 +534,7 @@ def _parse_html(name: str, text: str, page_url: str, p: dict) -> list[dict]:
             "body": body[:MAX_BODY],
             "street": street,
             "developer": p.get("developer") or name,
+            "wbs": wbs,
         })
     return out
 

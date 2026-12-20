@@ -292,8 +292,26 @@ def load_state() -> dict:
             st["owner_id"] = int(st["subs"][0])
         except (TypeError, ValueError):
             pass
+    normalize_portal_rows(st)
     prune_portal_state(st)
     return st
+
+
+def normalize_portal_rows(st: dict) -> None:
+    """Fix stored rows from portals whose district/WBS parsing changed."""
+    rows = st.get("listings") or {}
+    if not isinstance(rows, dict):
+        return
+    for row in rows.values():
+        if not isinstance(row, dict) or row.get("source") != "adler":
+            continue
+        dist = str(row.get("district") or "").strip()
+        if not dist or dist == "Berlin" or re.fullmatch(r"\d{5}", dist):
+            fixed = portals._district(row.get("body") or "")
+            if fixed:
+                row["district"] = fixed
+        if not row.get("wbs"):
+            row["wbs"] = "none"
 
 
 def prune_portal_state(st: dict) -> None:
