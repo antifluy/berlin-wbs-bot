@@ -57,6 +57,7 @@ REQUEST_TIMEOUT = 15
 LOOP_MAX_SEC = int(os.environ.get("LOOP_MAX_SEC", "19500"))
 LOOP_POLL_WAIT = 15
 ALERT_COOLDOWN = 6 * 3600
+QUALITY_VERSION = 2
 REMOVE_PUSH_LIMIT = 8
 GEO_KEEP_DAYS = 180
 
@@ -2234,9 +2235,10 @@ async def check_portal_quality(http, cfg, st) -> int:
     send problems to the owner only."""
     day = _today_berlin()
     pq = st.setdefault("portal_quality", {})
-    if pq.get("day") == day:
+    if pq.get("day") == day and pq.get("v") == QUALITY_VERSION:
         return 0
     pq["day"] = day
+    pq["v"] = QUALITY_VERSION
     issues = _portal_quality_issues(st)
     pq["issues"] = issues
     pq["ts"] = int(time.time())
@@ -2435,10 +2437,12 @@ async def run_cycle(http, cfg, st, dl) -> int:
         try:
             raw, used = await portals.fetch(http, name, cached_url=cached, dl=dl)
             ads = _to_ads(raw)
+            pconf = portals.get(name)
             quality = {
                 "n": len(ads),
                 "district": sum(1 for a in ads if a.district),
-                "wbs": sum(1 for a in ads if a.wbs),
+                "wbs": (len(ads) if pconf.get("detail_wbs")
+                        else sum(1 for a in ads if a.wbs)),
                 "price": sum(1 for a in ads if a.price),
                 "size": sum(1 for a in ads if a.size),
             }
