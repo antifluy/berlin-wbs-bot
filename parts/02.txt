@@ -1,0 +1,240 @@
+    try:
+        return float(str(s).strip().replace(".", "").replace(",", "."))
+    except ValueError:
+        return None
+
+
+def _ibw_field(txt: str, label: str) -> str | None:
+    m = re.search(re.escape(label) + r":\s*\|\s*([^|]+)", txt)
+    return m.group(1).strip() if m else None
+
+
+def _ibw_card(card) -> Ad | None:
+    txt = card.get_text(" | ", strip=True)
+    if "Wohnfläche:" not in txt or "Adresse:" not in txt:
+        return None
+    link = ""
+    for a in card.select("a[href^='http']"):
+        h = a.get("href") or ""
+        host = urlparse(h).netloc.lower()
+        if any(x in host for x in ("matomo", "openstreetmap", "osmfoundation")):
+            continue
+        link = h
+        break
+    if not link:
+        return None
+    title = txt.split("Alle Details")[0].strip(" |").replace("\n", " ")
+    title = re.sub(r"\s+", " ", title).strip() or txt[:80]
+    address = _ibw_field(txt, "Adresse") or ""
+    street = address.split(",")[0].strip() or None
+    if street and not re.search(r"\d", street):
+        street = portals.extract_street(f"{address} {txt[:600]}") or street
+    plz = re.search(r"\b(\d{5})\b", address)
+    area_name = address.rsplit(",", 1)[-1].strip() if "," in address else ""
+    district = " ".join(p for p in [plz.group(1) if plz else "", area_name]
+                        if p and not p.isdigit())
+    cold = _de_float((_ibw_field(txt, "Kaltmiete") or "").replace("€", ""))
+    extras = _de_float((_ibw_field(txt, "Nebenkosten") or "").replace("€", ""))
+    warm = _de_float((_ibw_field(txt, "Gesamtmiete") or "").replace("€", ""))
+    if warm is None and cold is not None:
+        warm = cold + (extras or 0)
+    size = _de_float((_ibw_field(txt, "Wohnfläche") or "").replace("m²", ""))
+    rooms = _de_float(_ibw_field(txt, "Zimmeranzahl"))
+    wbs_raw = (_ibw_field(txt, "WBS") or "").lower()
+    if "nicht" in wbs_raw or "nein" in wbs_raw:
+        wbs = "none"
+    elif "erforderlich" in wbs_raw or wbs_raw == "ja":
+        wbs = "required"
+    elif wbs_raw:
+        wbs = "unknown"
+    else:
+        wbs = ""
+    label, special = parse_wbs_detail(txt.split("Alle Details")[0])
+    host = urlparse(link).netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    developer = next((v for k, v in IBW_DEVELOPERS.items() if host.endswith(k)),
+                     host or "inberlinwohnen")
+    return Ad(
+        key="ibw:" + hashlib.sha1(link.encode()).hexdigest()[:14],
+        source="inberlinwohnen",
+        title=title[:180],
+        url=link,
+        price=int(round(warm)) if warm is not None else None,
+        size=size,
+        rooms=rooms,
+        district=district[:80] or "Berlin",
+        body=txt[:4000],
+        street=street,
+        developer=developer,
+        cold=cold,
+        extras=extras,
+        wbs=wbs,
+        wbs_label=label,
+        wbs_special=special,
+    )
+
+
+async def inberlinwohnen(http, cfg, dl) -> list[Ad]:
+    """Official joint portal of Berlin's state-owned landlords (7 companies).
+    Cards carry address, rooms, size, cold rent, extras, warm rent and WBS.
+    Full scan on the first run (all pages), then only the newest pages."""
+    full = bool(cfg.get("_ibw_full_scan"))
+    pages = 0 if full else int((cfg.get("pages") or {}).get("inberlinwohnen", 2))
+    out: list[Ad] = []
+    seen: set[str] = set()
+    total_pages: int | None = None
+    page = 1
+    while True:
+        if total_pages is not None and page > total_pages:
+            break
+        if not full and page > pages:
+            break
+        if dl.expired():
+            log.warning("inberlinwohnen: deadline hit at page %s", page)
+            break
+        url = IBW_URL if page == 1 else f"{IBW_URL}?page={page}"
+        r = None
+        cards = []
+        for attempt in range(3):
+            try:
+                r = await http.get(url, headers=BASE_HEADERS,
+                                   timeout=dl.timeout(25), follow_redirects=True)
+            except httpx.HTTPError as exc:
+                log.warning("inberlinwohnen page %s net: %s", page, exc)
+                r = None
+            if r is not None and r.status_code == 200:
+                soup = BeautifulSoup(r.text, "html.parser")
+                cards = soup.select("div.list__details")
+                if cards:
+                    break
+            await asyncio.sleep(1.5 + attempt)
+        if r is None or r.status_code != 200 or not cards:
+            if page == 1:
+                code = r.status_code if r is not None else "net"
+                raise SourceError(f"inberlinwohnen HTTP {code} / no cards")
+            break
+        if total_pages is None:
+            m = re.search(r"Zeige\s+\d+\s+bis\s+\d+\s+von\s+(\d+)",
+                          soup.get_text(" ", strip=True))
+            if m:
+                total = int(m.group(1))
+                total_pages = max(1, (total + 9) // 10) if total else 1
+        for card in cards:
+            ad = _ibw_card(card)
+            if ad is None or ad.key in seen:
+                continue
+            seen.add(ad.key)
+            out.append(ad)
+        page += 1
+        if (total_pages is None or page <= total_pages) and (full or page <= pages):
+            await asyncio.sleep(0.35)
+    return out
+
+
+FETCHERS = {
+    "inberlinwohnen": inberlinwohnen,
+    "kleinanzeigen": kleinanzeigen,
+    "wggesucht": wggesucht,
+    "immoscout": immoscout,
+}
+
+
+# ---------------------------------------------------------------- wbs / jobcenter
+
+WBS_LIMITS = {
+    100: (12000, 18000, 4100, 500),
+    140: (16800, 25200, 5740, 700),
+    160: (19200, 28800, 6560, 800),
+    180: (21600, 32400, 7380, 900),
+    220: (26400, 39600, 9020, 1100),
+}
+
+# Jobcenter Berlin, AV-Wohnen 2026: Richtwert Bruttokaltmiete (regular / social
+# housing +10 %), heating limit (Erdgas 100-250 m²), Klimabonus.
+JC_BASE = {1: 449.0, 2: 543.40, 3: 668.80, 4: 752.40, 5: 903.72}
+JC_SOCIAL = {1: 494.0, 2: 598.0, 3: 736.0, 4: 828.0, 5: 994.50}
+JC_HEAT = {1: 133.0, 2: 172.9, 3: 212.8, 4: 239.4, 5: 271.32}
+JC_KLIMA = {1: 24.0, 2: 31.0, 3: 38.0, 4: 43.0, 5: 48.5}
+JC_EXTRA = 106.32
+JC_SOCIAL_EXTRA = 117.0
+JC_HEAT_EXTRA = 31.0
+JC_KLIMA_EXTRA = 5.5
+CHANCE_LABELS = {"high": "высокий", "medium": "средний", "low": "низкий",
+                 "no": "очень низкий", "unknown": "неизвестно"}
+CHANCE_RANK = {"no": 0, "low": 1, "medium": 2, "high": 3, "unknown": 2}
+
+_AGE_RE = re.compile(
+    r"\bab\s+(?:50|55|60|65)\b|(?:50|55|60|65)\s*Jahre?\b"
+    r"|Wohnen im Alter|WohnAktiv|Servicewohnen|betreutes Wohnen|Senioren(?:wohn|residenz|\b)",
+    re.I,
+)
+_WG_RE = re.compile(
+    r"(?<![a-zäöüß])wg(?![a-zäöüß])"
+    r"|wohngemeinschaft|mitbewohner(?:in)?\b|flatmates?|roommates?"
+    r"|\bshared\s+(?:flat|apartment|room)\b|\broom\s+in\b"
+    r"|\bzimmer\s+in\s+(?:einer\s+)?(?:wg|wohngemeinschaft)\b"
+    r"|wg[-\s]?(?:tauglich|geeignet|fähig|zimmer|wohnen)\b|\bco-?living\b",
+    re.I,
+)
+
+
+def is_wg(ad: Ad) -> bool:
+    txt = " ".join(filter(None, [ad.title, ad.district, ad.body]))
+    return bool(_WG_RE.search(txt or ""))
+
+
+def wbs_income_limit(level: int, household: int, children: int = 0) -> int:
+    base1, base2, per_extra, per_child = WBS_LIMITS.get(level, WBS_LIMITS[100])
+    h = max(1, int(household))
+    lim = base1 if h == 1 else base2 + per_extra * (h - 2)
+    return lim + per_child * max(0, int(children))
+
+
+def parse_wbs_detail(txt: str) -> tuple[str, bool]:
+    """WBS level label ("WBS 160–220") and special-needs flag from free text."""
+    if not txt:
+        return "", False
+    special = bool(re.search(
+        r"besonderem\s+wohnbedarf|besondere[nr]?\s+wohnbed(?:arf|ürfnis)",
+        txt, re.I))
+    vals: set[int] = set()
+    for m in re.finditer(r"wbs[^.|]{0,45}", txt, re.I):
+        for n in re.findall(r"\b(\d{3})\b", m.group(0)):
+            v = int(n)
+            if 100 <= v <= 220:
+                vals.add(v)
+    for m in re.finditer(r"\b(\d{3})\s*%?\s*wbs\b", txt, re.I):
+        v = int(m.group(1))
+        if 100 <= v <= 220:
+            vals.add(v)
+    label = ""
+    if vals:
+        lo, hi = min(vals), max(vals)
+        label = f"WBS {lo}" if lo == hi else f"WBS {lo}–{hi}"
+    return label, special
+
+
+def wbs_fit(ad: Ad) -> tuple[bool, str]:
+    state = (ad.wbs or "").strip().lower()
+    label = (ad.wbs_label or "").strip()
+    if ad.wbs_special:
+        return False, "особые требования (возраст / особый жилой спрос) — не подходит"
+    if state == "none":
+        return True, "не нужен"
+    if state in ("required", "erforderlich", "ja") or label:
+        tail = f" ({label})" if label else ""
+        return True, f"нужен{tail} — твой WBS 100 подходит"
+    if state == "unknown":
+        return True, "неизвестно (уточнить у застройщика)"
+    return True, "не указан"
+
+
+def jc_base(h: int, social: bool = False) -> float:
+    h = max(1, int(h))
+    table = JC_SOCIAL if social else JC_BASE
+    if h <= 5:
+        return table[h]
+    extra = JC_SOCIAL_EXTRA if social else JC_EXTRA
+    return table[5] + extra * (h - 5)
+
