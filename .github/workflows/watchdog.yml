@@ -1,0 +1,51 @@
+name: watchdog
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: watchdog
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: install
+        run: pip install httpx
+
+      - name: check
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python watchdog.py
+
+      - name: persist watchdog
+        if: always()
+        run: |
+          git config user.name "flatbot"
+          git config user.email "flatbot@users.noreply.github.com"
+          git add watchdog.json 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git commit -m "watchdog $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            for i in 1 2 3; do
+              if git pull --rebase --autostash -q origin "${GITHUB_REF_NAME}" && git push -q; then
+                exit 0
+              fi
+              git rebase --abort 2>/dev/null || true
+              sleep 3
+            done
+          fi
