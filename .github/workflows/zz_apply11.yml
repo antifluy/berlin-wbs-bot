@@ -16,8 +16,7 @@ jobs:
           for n in 00 01 02 03; do
             curl -sfL "https://raw.githubusercontent.com/antifluy/berlin-wbs-bot/${GITHUB_SHA}/parts/f$n" -o "parts/f$n"
           done
-          cat parts/f00 parts/f01 parts/f02 parts/f03 > p.b64
-          base64 -d p.b64 > p.diff.gz
+          cat parts/f00 parts/f01 parts/f02 parts/f03 > p.diff.gz
           echo "e5f5bba452143446ad3c3bd9f8f05e8f50a81c42d2b9bc3b31421741ff9ffed7  p.diff.gz" | sha256sum -c -
           gzip -dc p.diff.gz > p.diff
           git apply --check p.diff
