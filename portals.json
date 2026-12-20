@@ -274,7 +274,8 @@
       ],
       "wbs_default": "unknown",
       "delay": 0.6,
-      "detail_price": true
+      "detail_price": true,
+      "wbs_detail_text": true
     },
     "deutsche_wohnen": {
       "enabled": true,
@@ -311,7 +312,8 @@
       ],
       "wbs_default": "unknown",
       "delay": 0.6,
-      "detail_price": true
+      "detail_price": true,
+      "wbs_detail_text": true
     },
     "charlotte": {
       "enabled": true,

@@ -60,6 +60,13 @@ ALERT_COOLDOWN = 6 * 3600
 QUALITY_VERSION = 2
 REMOVE_PUSH_LIMIT = 8
 GEO_KEEP_DAYS = 180
+OUTBOX_MAX = 150
+OUTBOX_TTL = 3 * 86400
+OUTBOX_MAX_TRIES = 20
+OUTBOX_DRAIN_MAX = 25
+SOURCE_MISS_LIMIT = {"inberlinwohnen": 2, "kleinanzeigen": 3, "immowelt": 3,
+                     "ohne_makler": 3, "wggesucht": 3, "immoscout": 3}
+IBW_FULL_SCAN_PERIOD = 2 * 3600
 
 DEFAULTS = {
     "bot_token": "",
@@ -252,6 +259,8 @@ def load_state() -> dict:
     st.setdefault("listings", {})
     st.setdefault("wbs_cache", {})
     st.setdefault("warm_cache", {})
+    st.setdefault("outbox", [])
+    st.setdefault("ibw_full_ts", 0)
     st.setdefault("geo_cache", {})
     st.setdefault("alerts", {})
     st.setdefault("hidden", {})
@@ -274,6 +283,8 @@ def load_state() -> dict:
         st["wbs_cache"] = {}
     if not isinstance(st["warm_cache"], dict):
         st["warm_cache"] = {}
+    if not isinstance(st["outbox"], list):
+        st["outbox"] = []
     if not isinstance(st["geo_cache"], dict):
         st["geo_cache"] = {}
     if not isinstance(st["alerts"], dict):
@@ -503,7 +514,105 @@ def _district(text: str) -> str | None:
     m = re.search(r"\b(1\d{4})\s+Berlin(?:\s+([A-ZÄÖÜ][\wÄÖÜäöüß-]+))?", text)
     if m:
         return " ".join(p for p in m.groups() if p)
+    return _district_from_text(text)
+
+
+_BERLIN_BEZIRKE = (
+    "Mitte", "Friedrichshain-Kreuzberg", "Pankow",
+    "Charlottenburg-Wilmersdorf", "Spandau", "Steglitz-Zehlendorf",
+    "Tempelhof-Schöneberg", "Neukölln", "Treptow-Köpenick",
+    "Marzahn-Hellersdorf", "Lichtenberg", "Reinickendorf",
+)
+
+_BERLIN_ORTS_TEILE = {
+    "Mitte": ["Moabit", "Wedding", "Tiergarten", "Hansaviertel",
+              "Alexanderplatz", "Rosenthaler Platz"],
+    "Friedrichshain-Kreuzberg": ["Friedrichshain", "Kreuzberg",
+                                "Boxhagener Platz", "Hermannplatz",
+                                "Warschauer Straße"],
+    "Pankow": ["Pankow", "Prenzlauer Berg", "Weißensee", "Heinersdorf",
+               "Blankenburg", "Karow", "Französisch Buchholz", "Rosenthal",
+               "Niederschönhausen", "Wilhelmsruh", "Blankenfelde",
+               "Kollwitzplatz", "Schönhauser Allee"],
+    "Charlottenburg-Wilmersdorf": ["Charlottenburg-Nord", "Charlottenburg",
+                                   "Wilmersdorf", "Westend", "Grunewald",
+                                   "Halensee", "Schmargendorf",
+                                   "Kurfürstendamm", "Savignyplatz"],
+    "Spandau": ["Spandau", "Staaken", "Gatow", "Kladow", "Hakenfelde",
+                "Falkenhagener Feld", "Haselhorst", "Siemensstadt",
+                "Wilhelmstadt"],
+    "Steglitz-Zehlendorf": ["Steglitz", "Zehlendorf", "Lankwitz",
+                            "Lichterfelde", "Dahlem", "Nikolassee", "Wannsee",
+                            "Schlachtensee"],
+    "Tempelhof-Schöneberg": ["Tempelhof", "Schöneberg", "Mariendorf",
+                             "Marienfelde", "Lichtenrade", "Friedenau"],
+    "Neukölln": ["Neukölln", "Britz", "Buckow", "Rudow", "Gropiusstadt"],
+    "Treptow-Köpenick": ["Treptow", "Köpenick", "Adlershof", "Altglienicke",
+                         "Bohnsdorf", "Grünau", "Müggelheim", "Rahnsdorf",
+                         "Friedrichshagen", "Schmöckwitz", "Oberschöneweide",
+                         "Niederschöneweide", "Johannisthal"],
+    "Marzahn-Hellersdorf": ["Marzahn", "Hellersdorf", "Biesdorf", "Kaulsdorf",
+                            "Mahlsdorf"],
+    "Lichtenberg": ["Lichtenberg", "Friedrichsfelde", "Karlshorst", "Rummelsburg",
+                    "Fennpfuhl", "Hohenschönhausen", "Alt-Hohenschönhausen",
+                    "Neu-Hohenschönhausen", "Wartenberg", "Falkenberg",
+                    "Frankfurter Allee"],
+    "Reinickendorf": ["Reinickendorf", "Tegel", "Heiligensee", "Hermsdorf",
+                      "Frohnau", "Waidmannslust", "Wittenau",
+                      "Märkisches Viertel", "Lübars", "Borsigwalde",
+                      "Konradshöhe"],
+}
+_PLACE_PATTERNS: list[tuple[re.Pattern, str]] | None = None
+
+
+def _place_patterns() -> list[tuple[re.Pattern, str]]:
+    global _PLACE_PATTERNS
+    if _PLACE_PATTERNS is None:
+        pats: list[tuple[re.Pattern, str]] = []
+        for bez, places in _BERLIN_ORTS_TEILE.items():
+            names = list(places) + ([bez] if bez != "Mitte" else [])
+            for name in sorted(set(names), key=len, reverse=True):
+                f = _fold(name)
+                if f:
+                    pats.append((re.compile(
+                        r"(?<![a-z0-9])" + re.escape(f) + r"(?![a-z0-9])"), bez))
+        pats.sort(key=lambda x: -len(x[0].pattern))
+        _PLACE_PATTERNS = pats
+    return _PLACE_PATTERNS
+
+
+def _district_from_text(text: str) -> str | None:
+    """Berlin Bezirk from a district or Ortsteil name in free text."""
+    low = _fold(text)
+    if not low:
+        return None
+    for pat, bez in _place_patterns():
+        if pat.search(low):
+            return bez
+    if re.search(r"(?:berlin[\s-]+mitte\b|\bmitte\s*[,/()\-–]|\(\s*mitte\s*\)"
+                 r"|\bin\s+mitte\b|\bmitte\s+berlin\b)", low):
+        return "Mitte"
     return None
+
+
+def _bezirk_name(raw: str) -> str:
+    """Canonical Bezirk name for an OSM address part."""
+    f = _fold(raw or "")
+    if not f:
+        return ""
+    for bez in _BERLIN_BEZIRKE:
+        if _fold(bez) == f:
+            return bez
+    for bez, places in _BERLIN_ORTS_TEILE.items():
+        for pl in places:
+            if _fold(pl) == f:
+                return bez
+    return ""
+
+
+def _berlin_plz(text: str) -> str:
+    m = re.search(r"\b(1[0-4]\d{3})\b", text or "")
+    return m.group(1) if m else ""
 
 
 _BERLIN_WORD_RE = re.compile(r"\bberlin\b", re.I)
@@ -1022,11 +1131,21 @@ def _ibw_card(card) -> Ad | None:
         wbs = "none"
     elif "erforderlich" in wbs_raw or wbs_raw == "ja":
         wbs = "required"
+    elif re.search(r"\b(?:100|140|160|180|220)\b", wbs_raw):
+        wbs = "required"
     elif wbs_raw:
         wbs = "unknown"
     else:
         wbs = ""
     label, special = parse_wbs_detail(txt.split("Alle Details")[0])
+    if not label:
+        label2, special2 = parse_wbs_detail(txt)
+        label = label or label2
+        special = bool(special or special2)
+    if not wbs and label and not special:
+        wbs = "required"
+    elif not wbs and re.search(r"\bohne\s+wbs\b", txt, re.I):
+        wbs = "none"
     host = urlparse(link).netloc.lower()
     if host.startswith("www."):
         host = host[4:]
@@ -1061,6 +1180,7 @@ async def inberlinwohnen(http, cfg, dl) -> list[Ad]:
     out: list[Ad] = []
     seen: set[str] = set()
     total_pages: int | None = None
+    pages_scanned = 0
     page = 1
     while True:
         if total_pages is not None and page > total_pages:
@@ -1103,9 +1223,12 @@ async def inberlinwohnen(http, cfg, dl) -> list[Ad]:
                 continue
             seen.add(ad.key)
             out.append(ad)
+        pages_scanned = page
         page += 1
         if (total_pages is None or page <= total_pages) and (full or page <= pages):
             await asyncio.sleep(0.35)
+    cfg["_ibw_all_pages"] = bool(total_pages is not None and pages_scanned >= total_pages
+                                 and not dl.expired())
     return out
 
 
@@ -1398,15 +1521,136 @@ async def tg_call(http, token: str, method: str, _timeout: float = 45, **params)
     raise RuntimeError(f"{method}: retries exhausted")
 
 
-async def send(http, cfg, chat_id: int, text: str, reply_markup: dict | None = None):
+async def send_status(http, cfg, chat_id: int, text: str,
+                      reply_markup: dict | None = None) -> str:
+    """Send a Telegram message. Returns "ok", "retry" (temporary failure)
+    or "drop" (Telegram rejected the chat/message, do not retry)."""
+    url = f"https://api.telegram.org/bot{cfg['bot_token']}/sendMessage"
     params = dict(chat_id=chat_id, text=text, parse_mode="HTML",
                   disable_web_page_preview=False)
     if reply_markup:
         params["reply_markup"] = reply_markup
-    try:
-        await tg_call(http, cfg["bot_token"], "sendMessage", **params)
-    except Exception as exc:
-        log.warning("send to %s failed: %s", chat_id, exc)
+    last = ""
+    for attempt in range(4):
+        try:
+            r = await http.post(url, json=params, timeout=45)
+        except Exception as exc:
+            last = type(exc).__name__
+            await asyncio.sleep(1 + attempt * 2)
+            continue
+        if r.status_code == 429:
+            try:
+                retry = int((r.json().get("parameters") or {}).get("retry_after", 3))
+            except Exception:
+                retry = 3
+            await asyncio.sleep(max(1, min(retry, 30)))
+            last = "429"
+            continue
+        if r.status_code >= 500:
+            last = f"HTTP {r.status_code}"
+            await asyncio.sleep(1 + attempt * 2)
+            continue
+        try:
+            data = r.json()
+        except Exception:
+            return "retry"
+        if data.get("ok"):
+            return "ok"
+        desc = str(data.get("description") or "")
+        log.warning("send to %s rejected: %s", chat_id, desc[:160])
+        if 400 <= r.status_code < 500:
+            return "drop"
+        last = desc[:120]
+        await asyncio.sleep(1 + attempt * 2)
+    log.warning("send to %s failed: %s", chat_id, last)
+    return "retry"
+
+
+async def send(http, cfg, chat_id: int, text: str, reply_markup: dict | None = None):
+    return (await send_status(http, cfg, chat_id, text, reply_markup)) == "ok"
+
+
+def _outbox_list(st: dict) -> list:
+    q = st.get("outbox")
+    if not isinstance(q, list):
+        q = []
+        st["outbox"] = q
+    return q
+
+
+def _queue_message(st: dict, cid, text: str, key: str | None = None,
+                   kind: str = "", prio: bool = False) -> bool:
+    """Keep an undelivered alert in state so a later cycle sends it again."""
+    q = _outbox_list(st)
+    now = int(time.time())
+    for it in q:
+        if (isinstance(it, dict) and it.get("cid") == cid
+                and it.get("text") == text and it.get("kind") == kind):
+            return True
+    if len(q) >= OUTBOX_MAX:
+        q[:] = [it for it in q
+                if isinstance(it, dict) and now - int(it.get("ts") or 0) <= OUTBOX_TTL]
+    if len(q) >= OUTBOX_MAX:
+        q.pop(0)
+    q.append({"cid": int(cid), "text": text, "key": key or "",
+              "kind": kind, "prio": bool(prio), "ts": now, "tries": 0})
+    return True
+
+
+async def send_or_queue(http, cfg, st: dict, cid, text: str,
+                        key: str | None = None, kind: str = "",
+                        prio: bool = False, dl=None) -> bool:
+    """Send now; on a temporary error keep the alert in the outbox.
+    Returns True only when Telegram confirmed delivery."""
+    if dl is not None and dl.expired():
+        _queue_message(st, cid, text, key, kind, prio)
+        return False
+    markup = _page_keyboard([key], chat_id=cid, st=st) if key else None
+    res = await send_status(http, cfg, cid, text, markup)
+    if res == "ok":
+        return True
+    if res == "retry":
+        _queue_message(st, cid, text, key, kind, prio)
+    return False
+
+
+async def drain_outbox(http, cfg, st: dict, dl) -> int:
+    """Deliver alerts kept from earlier cycles when Telegram is reachable."""
+    q = _outbox_list(st)
+    if not q:
+        return 0
+    now = int(time.time())
+    sent = 0
+    keep: list = []
+    stop = False
+    for item in q:
+        if not isinstance(item, dict):
+            continue
+        cid = item.get("cid")
+        text = str(item.get("text") or "")
+        ts = int(item.get("ts") or 0)
+        tries = int(item.get("tries") or 0)
+        if not cid or not text or now - ts > OUTBOX_TTL or tries >= OUTBOX_MAX_TRIES:
+            continue
+        if stop or dl.expired() or sent >= OUTBOX_DRAIN_MAX:
+            keep.append(item)
+            continue
+        key = str(item.get("key") or "") or None
+        markup = _page_keyboard([key], chat_id=cid, st=st) if key else None
+        res = await send_status(http, cfg, int(cid), text, markup)
+        if res == "ok":
+            sent += 1
+            await asyncio.sleep(0.3)
+        elif res == "drop":
+            log.warning("outbox dropped %s for %s", item.get("kind"), cid)
+        else:
+            item["tries"] = tries + 1
+            keep.append(item)
+            stop = True
+    st["outbox"] = keep
+    if sent or keep:
+        log.info("outbox: delivered %d, left %d", sent, len(keep))
+    return sent
 
 
 def _num_fmt(v: float) -> str:
@@ -1781,10 +2025,13 @@ def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * r * math.asin(math.sqrt(a))
 
 
-async def _metro_lookup(http, street: str, dl) -> dict | None:
-    """Street -> nearest U/S-Bahn station walking minutes via OSM (cached)."""
-    q = f"{street}, Berlin, Germany"
-    r = await http.get(NOMINATIM_URL, params={"format": "json", "limit": 1, "q": q},
+async def _metro_lookup(http, street: str, dl, plz: str = "") -> dict | None:
+    """Street -> nearest U/S-Bahn station and Bezirk via OSM (cached)."""
+    q = (f"{street}, {plz} Berlin, Germany" if plz
+         else f"{street}, Berlin, Germany")
+    r = await http.get(NOMINATIM_URL,
+                       params={"format": "json", "limit": 1, "q": q,
+                               "addressdetails": 1},
                        headers=GEO_HEADERS, timeout=dl.timeout(10))
     if r.status_code != 200:
         return None
@@ -1792,6 +2039,12 @@ async def _metro_lookup(http, street: str, dl) -> dict | None:
     if not data:
         return None
     lat, lon = float(data[0]["lat"]), float(data[0]["lon"])
+    addr = data[0].get("address") or {}
+    district = ""
+    for field in ("borough", "city_district", "district", "suburb"):
+        district = _bezirk_name(str(addr.get(field) or ""))
+        if district:
+            break
     try:
         rr = await http.get(VBB_NEARBY_URL,
                             params={"latitude": lat, "longitude": lon,
@@ -1815,11 +2068,16 @@ async def _metro_lookup(http, street: str, dl) -> dict | None:
                 if best is None or float(dist) < best[0]:
                     best = (float(dist), name)
             if best is None:
-                return {"min": None, "station": "", "ts": int(time.time())}
+                return {"min": None, "station": "", "district": district,
+                        "ts": int(time.time())}
             minutes = max(1, int(round(best[0] / 80.0)))
-            return {"min": minutes, "station": best[1], "ts": int(time.time())}
+            return {"min": minutes, "station": best[1], "district": district,
+                    "ts": int(time.time())}
     except Exception as exc:
         log.info("vbb nearby failed: %s", str(exc)[:80])
+    if district:
+        return {"min": None, "station": "", "district": district,
+                "ts": int(time.time())}
     return None
 
 
@@ -1827,27 +2085,34 @@ async def _enrich_geo(http, cfg, st, ad: Ad, dl, budget: list[int]):
     if not ad.street:
         return
     cache = st.setdefault("geo_cache", {})
-    key = ad.street.strip().lower()
+    plz = _berlin_plz(f"{ad.district or ''} {ad.title} {ad.body[:600]}")
+    key = ad.street.strip().lower() + (f" @{plz}" if plz else "")
+    weak = not ad.district or str(ad.district).strip() in ("Berlin", "berlin")
     hit = cache.get(key)
     if isinstance(hit, dict):
         if hit.get("min") is not None:
             ad.metro_min = int(hit["min"])
             ad.metro_station = str(hit.get("station") or "")
-        return
+        if weak and hit.get("district"):
+            ad.district = str(hit["district"])
+        if hit.get("district") or not weak:
+            return
     if budget[0] <= 0 or dl.expired() or dl.left() < 25:
         return
     budget[0] -= 1
     geo = None
     try:
-        geo = await _metro_lookup(http, ad.street, dl)
+        geo = await _metro_lookup(http, ad.street, dl, plz)
     except Exception as exc:
         log.info("geo lookup failed %s: %s", ad.street, str(exc)[:80])
     if geo is not None:
         cache[key] = {"min": geo.get("min"), "station": geo.get("station") or "",
-                      "ts": int(time.time())}
+                      "district": geo.get("district") or "", "ts": int(time.time())}
         if geo.get("min") is not None:
             ad.metro_min = int(geo["min"])
             ad.metro_station = str(geo.get("station") or "")
+        if weak and geo.get("district"):
+            ad.district = str(geo["district"])
     await asyncio.sleep(1.0)
 
 
@@ -1885,6 +2150,12 @@ async def _enrich_wbs(http, cfg, st, ad: Ad, dl, budget: list[int]):
     detail_wbs = bool(pconf.get("detail_wbs"))
     need_detail = state in ("required", "unknown") or (not state and detail_wbs)
     if not need_detail or ad.wbs_label or ad.wbs_special:
+        return
+    wc = (st.get("warm_cache") or {}).get(ad.source or "")
+    wentry = wc.get(ad.url) if isinstance(wc, dict) else None
+    if isinstance(wentry, (list, tuple)) and len(wentry) >= 3:
+        if wentry[2]:
+            ad.wbs = str(wentry[2])
         return
     cache = st.setdefault("wbs_cache", {})
     hit = cache.get(ad.url)
@@ -2333,11 +2604,65 @@ async def _mark_removed(http, cfg, st, name, ads, pushed, dl):
                 pushed += 1
                 ucfg = user_cfg(st, cfg, cid)
                 text = "🔴 <b>Снята с сайта:</b>\n\n" + render(a[0], cfg=ucfg)
-                await send(http, cfg, cid, text)
-                await asyncio.sleep(0.3)
+                if await send_or_queue(http, cfg, st, cid, text, kind="removed",
+                                       prio=False, dl=dl):
+                    await asyncio.sleep(0.3)
     if gone:
         log.info("portal %s: %d listing(s) removed", name, gone)
         _bump_day(st, "removed", gone)
+    return pushed
+
+
+async def _mark_source_missing(http, cfg, st, name, ads, pushed, dl,
+                               covered: bool = True):
+    """Mark listings of a general source as removed after they disappeared
+    from its results SOURCE_MISS_LIMIT scans in a row. Missing scans are only
+    counted when the source returned a complete list (covered=True)."""
+    if not covered:
+        return pushed
+    present = {a.key for a in ads}
+    cat = st.get("listings") or {}
+    now = int(time.time())
+    limit = int(SOURCE_MISS_LIMIT.get(name, 3))
+    gone_rows: list[dict] = []
+    for key, row in list(cat.items()):
+        if not isinstance(row, dict) or row.get("removed"):
+            continue
+        if row.get("source") != name:
+            continue
+        if key in present:
+            if row.get("miss"):
+                row["miss"] = 0
+            continue
+        row["miss"] = int(row.get("miss") or 0) + 1
+        if row["miss"] >= limit:
+            row["removed"] = now
+            gone_rows.append(row)
+    if not gone_rows:
+        return pushed
+    log.info("source %s: %d listing(s) removed", name, len(gone_rows))
+    _bump_day(st, "removed", len(gone_rows))
+    # Only the joint portal returns its complete list; notify about those.
+    # Private search pages shift fast, so drop their stale rows silently.
+    if name != "inberlinwohnen":
+        return pushed
+    notified = 0
+    for row in gone_rows:
+        if notified >= REMOVE_PUSH_LIMIT or pushed >= MAX_PUSH_PER_RUN or dl.expired():
+            break
+        a = _to_ads([row])
+        if not a:
+            continue
+        notified += 1
+        for cid in _recipients(st, cfg, a[0]):
+            if cid is None or pushed >= MAX_PUSH_PER_RUN:
+                continue
+            pushed += 1
+            ucfg = user_cfg(st, cfg, cid)
+            text = "🔴 <b>Снята с сайта:</b>\n\n" + render(a[0], cfg=ucfg)
+            if await send_or_queue(http, cfg, st, cid, text, kind="removed",
+                                   prio=False, dl=dl):
+                await asyncio.sleep(0.3)
     return pushed
 
 
@@ -2351,14 +2676,37 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
     for ad in ads:
         if ad.key in st["seen"]:
             existing = cat.get(ad.key)
-            if (isinstance(existing, dict) and not existing.get("removed")
-                    and ad.price and existing.get("price")):
+            if isinstance(existing, dict) and existing.get("removed"):
+                # Back in the source results: return it to the catalog.
+                existing.pop("removed", None)
+                existing["miss"] = 0
+                existing["ts"] = int(time.time())
+                if ad.price:
+                    existing["price"] = ad.price
+                if ad.size:
+                    existing["size"] = ad.size
+                if ad.district and (not existing.get("district")
+                                    or existing.get("district") in ("Berlin",)):
+                    existing["district"] = ad.district
+                if (ad.wbs and ad.wbs != existing.get("wbs")
+                        and existing.get("wbs") in ("", "unknown", None)):
+                    existing["wbs"] = ad.wbs
+                continue
+            if isinstance(existing, dict):
+                if (ad.district
+                        and (not existing.get("district")
+                             or str(existing.get("district")).strip() == "Berlin")):
+                    existing["district"] = ad.district
+                if (ad.wbs and ad.wbs != existing.get("wbs")
+                        and existing.get("wbs") in ("", "unknown", None)):
+                    existing["wbs"] = ad.wbs
+            if (isinstance(existing, dict) and ad.price and existing.get("price")):
                 if int(ad.price) > int(existing["price"]):
                     existing["price"] = ad.price
                     if ad.size:
                         existing["size"] = ad.size
                     continue
-            if (isinstance(existing, dict) and not existing.get("removed")
+            if (isinstance(existing, dict)
                     and ad.price and existing.get("price")
                     and int(ad.price) < int(existing["price"])):
                 old = existing["price"]
@@ -2386,20 +2734,21 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
                     for cid in recs:
                         ucfg = user_cfg(st, cfg, cid)
                         prio = _priority_of(ad, ucfg)
+                        text = ((f"💶 <b>Цена снижена: {old} € → {ad.price} €</b>\n\n")
+                                + render(ad, cfg=ucfg))
                         if prio:
                             if prio_sent >= MAX_PRIORITY_PUSH_PER_RUN:
+                                _queue_message(st, cid, text, ad.key, "down", True)
                                 continue
                             prio_sent += 1
                         elif pushed >= MAX_PUSH_PER_RUN:
+                            _queue_message(st, cid, text, ad.key, "down", False)
                             continue
                         else:
                             pushed += 1
-                        text = ((f"💶 <b>Цена снижена: {old} € → {ad.price} €</b>\n\n")
-                                + render(ad, cfg=ucfg))
-                        await send(http, cfg, cid, text,
-                                   reply_markup=_page_keyboard([ad.key],
-                                                               chat_id=cid, st=st))
-                        await asyncio.sleep(0.3)
+                        if await send_or_queue(http, cfg, st, cid, text, key=ad.key,
+                                               kind="down", prio=prio, dl=dl):
+                            await asyncio.sleep(0.3)
             continue
         if not (_recipients(st, cfg, ad, pre=True)
                 or _near_recipients(st, cfg, ad, pre=True)):
@@ -2452,30 +2801,33 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
                 continue
             ucfg = user_cfg(st, cfg, cid)
             prio = _priority_of(ad, ucfg)
+            text = render(ad, cfg=ucfg)
             if prio:
                 if prio_sent >= MAX_PRIORITY_PUSH_PER_RUN:
+                    _queue_message(st, cid, text, ad.key, "new", True)
                     continue
                 prio_sent += 1
             else:
                 if pushed >= MAX_PUSH_PER_RUN:
+                    _queue_message(st, cid, text, ad.key, "new", False)
                     cap_hit = True
                     continue
                 pushed += 1
-            text = render(ad, cfg=ucfg)
-            await send(http, cfg, cid, text,
-                       reply_markup=_page_keyboard([ad.key], chat_id=cid, st=st))
-            await asyncio.sleep(0.3)
+            if await send_or_queue(http, cfg, st, cid, text, key=ad.key,
+                                   kind="new", prio=prio, dl=dl):
+                await asyncio.sleep(0.3)
         for cid, reason in nrecs:
-            if pushed >= MAX_PUSH_PER_RUN:
-                cap_hit = True
-                continue
             ucfg = user_cfg(st, cfg, cid)
-            pushed += 1
             text = ("🔎 <b>Почти подходит</b>\n" + html.escape(reason) + "\n\n"
                     + render(ad, cfg=ucfg))
-            await send(http, cfg, cid, text,
-                       reply_markup=_page_keyboard([ad.key], chat_id=cid, st=st))
-            await asyncio.sleep(0.3)
+            if pushed >= MAX_PUSH_PER_RUN:
+                _queue_message(st, cid, text, ad.key, "near", False)
+                cap_hit = True
+                continue
+            pushed += 1
+            if await send_or_queue(http, cfg, st, cid, text, key=ad.key,
+                                   kind="near", prio=False, dl=dl):
+                await asyncio.sleep(0.3)
         if cap_hit:
             log.warning("push cap reached, remainder next run")
             return pushed, True
@@ -2489,6 +2841,10 @@ async def run_cycle(http, cfg, st, dl) -> int:
     prune_portal_state(st)
     prune_disabled_sources(st, cfg)
     st["filter_stats"] = {"ts": int(time.time()), "counts": {}}
+    try:
+        pushed = await drain_outbox(http, cfg, st, dl)
+    except Exception:
+        log.exception("outbox drain failed")
     stats = st.setdefault("portal_stats", {})
     geo_budget = [20 if first else 8]
 
@@ -2549,8 +2905,15 @@ async def run_cycle(http, cfg, st, dl) -> int:
         if dl.expired():
             log.warning("deadline hit before source %s", name)
             break
-        full_ibw = name == "inberlinwohnen" and not st.get("ibw_full_scan")
-        src_cfg = dict(cfg, _ibw_full_scan=True) if full_ibw else cfg
+        first_ibw_full = name == "inberlinwohnen" and not st.get("ibw_full_scan")
+        periodic_ibw_full = (name == "inberlinwohnen" and bool(st.get("ibw_full_scan"))
+                             and int(time.time()) - int(st.get("ibw_full_ts") or 0)
+                             >= IBW_FULL_SCAN_PERIOD)
+        full_ibw = first_ibw_full or periodic_ibw_full
+        src_cfg = dict(cfg)
+        src_cfg["_ibw_all_pages"] = False
+        if full_ibw:
+            src_cfg["_ibw_full_scan"] = True
         try:
             if name == "kleinanzeigen":
                 ads = await fetcher(http, src_cfg, dl, st=st)
@@ -2565,11 +2928,13 @@ async def run_cycle(http, cfg, st, dl) -> int:
         st.setdefault("source_stats", {})[name] = {
             "count": len(ads), "status": "ok", "error": "",
             "ts": int(time.time())}
-        if full_ibw:
+        if first_ibw_full:
             st["ibw_full_scan"] = True
+        if full_ibw:
+            st["ibw_full_ts"] = int(time.time())
         scanned += len(ads)
         log.info("%s: %d ads", name, len(ads))
-        silent = first or (full_ibw and cfg.get("silent_first_run", True))
+        silent = first or (first_ibw_full and cfg.get("silent_first_run", True))
         pushed, capped = await _ingest(http, cfg, st, _sort_priority(st, cfg, ads),
                                        silent, pushed, dl, geo_budget)
         if (name == "inberlinwohnen" and st.get("ibw_full_scan")
@@ -2578,6 +2943,13 @@ async def run_cycle(http, cfg, st, dl) -> int:
             log.info("first-scan digest: %d message(s)", n)
         if capped:
             return pushed
+        try:
+            pushed = await _mark_source_missing(
+                http, cfg, st, name, ads, pushed, dl,
+                covered=(name != "inberlinwohnen"
+                         or bool(src_cfg.get("_ibw_all_pages"))))
+        except Exception:
+            log.exception("mark missing failed for %s", name)
         await asyncio.sleep(0.8 + random.random() * 0.5)
 
     if st.get("ibw_full_scan") and not st.get("ibw_digest_sent"):
@@ -2610,6 +2982,11 @@ async def run_cycle(http, cfg, st, dl) -> int:
             log.warning("catalog drop alert: %s -> %s", prev_count, active_now)
     st["last_catalog_count"] = active_now
 
+    if st.get("outbox") and not dl.expired():
+        try:
+            await drain_outbox(http, cfg, st, dl)
+        except Exception:
+            log.exception("outbox drain failed")
     log.info("done: scanned %d, pushed %d, %.0fs", scanned, pushed,
              RUN_BUDGET_SEC - dl.left())
     return pushed
@@ -2736,6 +3113,9 @@ async def cmd_status(http, cfg, chat_id: int, st: dict):
         f"Подписчиков: {len(st.get('subs') or [])} · под твои фильтры: {len(active)} · "
         f"всего в базе: {_real_seen_count(st)} · скрыто тобой: {my_hidden}",
     ]
+    ob = st.get("outbox")
+    if isinstance(ob, list) and ob:
+        lines.append(f"Очередь отправки (повтор при сбое): {len(ob)}")
     sources = cfg.get("sources") or {}
     enabled = [n for n, on in sources.items() if on]
     sstats = st.get("source_stats") or {}

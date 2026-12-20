@@ -67,6 +67,7 @@ DEFAULTS = {
     "page_size": 0,
     "wbs_default": "",
     "detail_price": False,
+    "wbs_detail_text": False,
 }
 
 BASE_HEADERS = {
@@ -784,8 +785,10 @@ async def _apply_detail_prices(http, name: str, ads: list[dict], p: dict,
                                cache: dict | None = None) -> None:
     """Use the warm rent from each detail page (list APIs often give cold
     rent). If the warm rent cannot be read, the price stays empty.
-    cache[portal][url] = [cold_price, warm_price]: the detail page is opened
-    again only for a new ad or when the cold price in the list changed."""
+    For portals with wbs_detail_text also read the WBS requirement from the
+    same page (empty string when the page does not state it).
+    cache[portal][url] = [cold_price, warm_price, wbs]: the detail page is
+    opened again only for a new ad or when the cold price in the list changed."""
     headers = dict(BASE_HEADERS)
     headers.update(p.get("headers") or {})
     headers["Accept"] = ("text/html,application/xhtml+xml,application/xml;q=0.9,"
@@ -800,18 +803,22 @@ async def _apply_detail_prices(http, name: str, ads: list[dict], p: dict,
             if u not in current:
                 pcache.pop(u, None)
     sem = asyncio.Semaphore(5)
+    want_wbs = bool(p.get("wbs_detail_text"))
 
     async def one(ad: dict) -> None:
         url = str(ad.get("url") or "")
         cold = ad.get("price")
         if pcache is not None and cold is not None:
             hit = pcache.get(url)
-            if (isinstance(hit, (list, tuple)) and len(hit) == 2
+            if (isinstance(hit, (list, tuple)) and len(hit) == 3
                     and hit[0] == cold and isinstance(hit[1], int)
                     and hit[1] > 0):
                 ad["price"] = hit[1]
+                if want_wbs and hit[2]:
+                    ad["wbs"] = hit[2]
                 return
         warm = None
+        wbs = ""
         async with sem:
             for attempt in range(2):
                 if dl.expired():
@@ -822,7 +829,10 @@ async def _apply_detail_prices(http, name: str, ads: list[dict], p: dict,
                                        timeout=dl.timeout(REQUEST_TIMEOUT),
                                        follow_redirects=True)
                     if r.status_code == 200:
-                        warm = _warm_from_text(_html_text(r.text))
+                        text = _html_text(r.text)
+                        warm = _warm_from_text(text)
+                        if want_wbs:
+                            wbs = _wbs_from_text(text)
                         if warm is not None:
                             break
                 except httpx.HTTPError as exc:
@@ -830,8 +840,10 @@ async def _apply_detail_prices(http, name: str, ads: list[dict], p: dict,
                              type(exc).__name__)
                 await asyncio.sleep(0.8 + attempt)
         ad["price"] = warm
+        if want_wbs and wbs:
+            ad["wbs"] = wbs
         if pcache is not None and warm is not None and cold is not None:
-            pcache[url] = [cold, warm]
+            pcache[url] = [cold, warm, wbs]
 
     await asyncio.gather(*(one(ad) for ad in ads))
 
