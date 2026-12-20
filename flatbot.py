@@ -213,10 +213,34 @@ def load_state() -> dict:
         st["listings"] = {}
     if not isinstance(st["wbs_cache"], dict):
         st["wbs_cache"] = {}
+    prune_portal_state(st)
     return st
 
 
+def prune_portal_state(st: dict) -> None:
+    """Forget cached status/URL/seen/listing data of portals switched off."""
+    data = portals.load()
+    off = {n for n, p in data.items() if not (p or {}).get("enabled")}
+    if not off:
+        return
+    for key in ("portal_stats", "portal_urls"):
+        node = st.get(key)
+        if isinstance(node, dict):
+            for n in list(node):
+                if n in off:
+                    node.pop(n, None)
+    for key in ("seen", "listings"):
+        node = st.get(key)
+        if isinstance(node, dict):
+            for k in list(node):
+                if k.startswith("portal:"):
+                    parts = k.split(":", 2)
+                    if len(parts) >= 2 and parts[1] in off:
+                        node.pop(k, None)
+
+
 def save_state(st: dict):
+    prune_portal_state(st)
     cutoff = int(time.time()) - STATE_KEEP_DAYS * 86400
     seen = {k: v for k, v in list(st["seen"].items()) if int(v) >= cutoff}
     if len(seen) > MAX_SEEN:
@@ -700,7 +724,7 @@ def wbs_fit(ad: Ad) -> tuple[bool, str]:
     label = (ad.wbs_label or "").strip()
     if ad.wbs_special:
         return False, "особые требования (возраст / особый жилой спрос) — не подходит"
-    if state == "none":
+    if state == "none" and not label:
         return True, "не нужен"
     if state in ("required", "erforderlich", "ja") or label:
         tail = f" ({label})" if label else ""
@@ -921,6 +945,50 @@ async def broadcast(http, cfg, st, text: str):
         await asyncio.sleep(0.4)
 
 
+def _catalog_rows(st: dict, limit: int) -> list[dict]:
+    all_rows = st.get("listings") or {}
+    return sorted(all_rows.values(), key=lambda r: (r or {}).get("ts") or 0,
+                  reverse=True)[:limit]
+
+
+def _catalog_chunks(cfg: dict, rows: list[dict], head: str) -> list[str]:
+    chunks: list[str] = []
+    cur = head
+    shown = 0
+    for row in rows:
+        ads = _to_ads([row])
+        if not ads:
+            continue
+        shown += 1
+        card = render(ads[0], index=shown, cfg=cfg)
+        if len(cur) + len(card) + 2 > 3800 and cur != head:
+            chunks.append(cur)
+            cur = card
+        else:
+            cur = cur + "\n\n" + card
+    if cur != head:
+        chunks.append(cur)
+    return chunks
+
+
+async def send_digest(http, cfg, st) -> int:
+    """Send the found-flat list to subscribers once after the first full scan."""
+    all_rows = st.get("listings") or {}
+    rows = _catalog_rows(st, 50)
+    if not rows:
+        st["ibw_digest_sent"] = True
+        return 0
+    head = (f"Первый полный скан завершён. Под фильтры подходит: {len(all_rows)}. "
+            f"Показываю последние {len(rows)}.")
+    chunks = _catalog_chunks(cfg, rows, head)
+    for chat_id in list(st.get("subs") or []):
+        for chunk in chunks:
+            await send(http, cfg, chat_id, chunk)
+            await asyncio.sleep(0.4)
+    st["ibw_digest_sent"] = True
+    return len(chunks)
+
+
 # ---------------------------------------------------------------- cycle
 
 def _to_ads(rows: list[dict]) -> list[Ad]:
@@ -1042,6 +1110,7 @@ async def run_cycle(http, cfg, st, dl) -> int:
     first = len(st["seen"]) == 0
     pushed = 0
     scanned = 0
+    prune_portal_state(st)
     stats = st.setdefault("portal_stats", {})
 
     for name, fetcher in FETCHERS.items():
@@ -1063,9 +1132,17 @@ async def run_cycle(http, cfg, st, dl) -> int:
         log.info("%s: %d ads", name, len(ads))
         silent = first or (full_ibw and cfg.get("silent_first_run", True))
         pushed, capped = await _ingest(http, cfg, st, ads, silent, pushed, dl)
+        if (name == "inberlinwohnen" and st.get("ibw_full_scan")
+                and not st.get("ibw_digest_sent")):
+            n = await send_digest(http, cfg, st)
+            log.info("first-scan digest: %d message(s)", n)
         if capped:
             return pushed
         await asyncio.sleep(0.8 + random.random() * 0.5)
+
+    if st.get("ibw_full_scan") and not st.get("ibw_digest_sent"):
+        n = await send_digest(http, cfg, st)
+        log.info("first-scan digest: %d message(s)", n)
 
     for name in portals.enabled_names():
         if dl.expired():
@@ -1136,30 +1213,13 @@ async def cmd_list(http, cfg, chat_id: int, st: dict, rest: str):
         limit = 10
     limit = max(1, min(limit, 50))
     all_rows = st.get("listings") or {}
-    rows = sorted(all_rows.values(), key=lambda r: (r or {}).get("ts") or 0,
-                  reverse=True)[:limit]
+    rows = _catalog_rows(st, limit)
     if not rows:
         await send(http, cfg, chat_id,
                    "Пока пусто: бот ещё не нашёл квартир под фильтры.")
         return
     head = f"Найдено под фильтры: {len(all_rows)}. Показываю последние {len(rows)}."
-    chunks: list[str] = []
-    cur = head
-    shown = 0
-    for row in rows:
-        ads = _to_ads([row])
-        if not ads:
-            continue
-        shown += 1
-        card = render(ads[0], index=shown, cfg=cfg)
-        if len(cur) + len(card) + 2 > 3800 and cur != head:
-            chunks.append(cur)
-            cur = card
-        else:
-            cur = cur + "\n\n" + card
-    if cur != head:
-        chunks.append(cur)
-    for chunk in chunks:
+    for chunk in _catalog_chunks(cfg, rows, head):
         await send(http, cfg, chat_id, chunk)
         await asyncio.sleep(0.4)
 
@@ -1235,8 +1295,10 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
         rows = []
         for name in portals.names():
             p = portals.get(name)
+            if not p.get("enabled"):
+                rows.append(f"выкл  {name}")
+                continue
             stat = (st.get("portal_stats") or {}).get(name) or {}
-            mark = "вкл " if p.get("enabled") else "выкл"
             status = stat.get("status") or ("—" if not stat else "?")
             tail = f" · {stat.get('count', 0)} шт · {status}" if stat else ""
             u = stat.get("url") or ""
@@ -1245,7 +1307,7 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
                 tail += f" · {path[:44]}"
             if stat.get("error") and status != "ok":
                 tail += f"\n     {stat['error']}"
-            rows.append(f"{mark}  {name}{tail}")
+            rows.append(f"вкл   {name}{tail}")
         pending = st.get("portal_toggles") or {}
         if pending:
             rows.append("")
@@ -1278,12 +1340,14 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
         last = int(st.get("last_run") or 0)
         when = (time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(last))
                 if last else "ещё не было")
-        ok = sum(1 for v in (st.get("portal_stats") or {}).values()
-                 if (v or {}).get("status") == "ok")
+        enabled = portals.enabled_names()
+        pstats = st.get("portal_stats") or {}
+        ok = sum(1 for n in enabled
+                 if (pstats.get(n) or {}).get("status") == "ok")
         await send(http, cfg, chat_id,
                    f"в базе: {len(st['seen'])} объявлений\n"
                    f"подписчиков: {len(st['subs'])}\n"
-                   f"порталов ok: {ok}\n"
+                   f"площадок вкл: {len(enabled)}, ok: {ok}\n"
                    f"последний прогон: {when}")
     elif cmd == "/set":
         await cmd_set(http, cfg, chat_id, rest)
