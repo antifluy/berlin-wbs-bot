@@ -16,9 +16,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import base64, gzip, hashlib, pathlib
-          parts = b''.join(pathlib.Path(f'parts/f{i:02d}').read_bytes() for i in range(7))
-          gz = base64.b64decode(parts)
+          import gzip, hashlib, pathlib
+          gz = b''.join(pathlib.Path(f'parts/f{i:02d}').read_bytes() for i in range(7))
           h = hashlib.sha256(gz).hexdigest()
           assert h == '488adc5600822498524162f1cd8873503ec73287c60a03c73692b82f2f9fec49', h
           diff = gzip.decompress(gz)
