@@ -6,7 +6,7 @@
   "household_size": 1,
   "wbs_level": 100,
   "pages": { "inberlinwohnen": 2, "kleinanzeigen": 2, "wggesucht": 1 },
-  "sources": { "inberlinwohnen": true, "kleinanzeigen": true, "wggesucht": true, "immoscout": false },
+  "sources": { "inberlinwohnen": true, "kleinanzeigen": true, "wggesucht": false, "immoscout": false },
   "filters": {
     "min_rent_warm": 0,
     "max_rent_warm": 650,

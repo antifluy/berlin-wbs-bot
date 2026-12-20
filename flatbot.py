@@ -25,7 +25,7 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urljoin, quote_plus, urlparse
+from urllib.parse import urljoin, quote_plus, unquote, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -56,7 +56,7 @@ DEFAULTS = {
     "wbs_level": 100,
     "pages": {"inberlinwohnen": 2, "kleinanzeigen": 2, "wggesucht": 1},
     "sources": {"inberlinwohnen": True, "kleinanzeigen": True,
-                "wggesucht": True, "immoscout": False},
+                "wggesucht": False, "immoscout": False},
     "filters": {
         "min_rent_warm": 0,
         "max_rent_warm": 650,
@@ -1043,8 +1043,7 @@ async def _enrich_wbs(http, cfg, st, ad: Ad, dl, budget: list[int]):
         ad.wbs_label = ad.wbs_label or str(hit.get("label") or "")
         ad.wbs_special = ad.wbs_special or bool(hit.get("special"))
         return
-    if (ad.source != "inberlinwohnen" or budget[0] <= 0 or dl.expired()
-            or dl.left() < 30):
+    if budget[0] <= 0 or dl.expired() or dl.left() < 30:
         return
     budget[0] -= 1
     try:
@@ -1066,6 +1065,56 @@ async def _enrich_wbs(http, cfg, st, ad: Ad, dl, budget: list[int]):
     await asyncio.sleep(0.25)
 
 
+def _canon_url(url: str) -> str:
+    try:
+        p = urlparse(url)
+    except ValueError:
+        return url
+    host = p.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = unquote(p.path or "").rstrip("/")
+    return f"{host}{path}"
+
+
+def _fp_key(ad: Ad) -> str:
+    """Fingerprint to catch the same flat published on inberlinwohnen and on a
+    landlord site with a different URL."""
+    if ad.size is None or ad.price is None or not ad.street:
+        return ""
+    dev = re.sub(r"[^a-z0-9]", "", _fold(ad.developer or ""))
+    street = re.sub(r"[^a-z0-9]", "", _fold(ad.street or ""))
+    if not dev or not street:
+        return ""
+    return f"fp:{dev}:{street}:{round(float(ad.size), 1)}:{int(ad.price)}"
+
+
+def _real_seen_count(st: dict) -> int:
+    return sum(1 for k in st.get("seen") or {}
+               if not str(k).startswith(("u:", "fp:")))
+
+
+def prune_disabled_sources(st: dict, cfg: dict) -> None:
+    """Drop cached seen/listing rows of sources switched off in config."""
+    sources = cfg.get("sources") or {}
+    off = []
+    if not sources.get("wggesucht"):
+        off.append("wgg:")
+    if not sources.get("kleinanzeigen"):
+        off.append("ka:")
+    if not sources.get("immoscout"):
+        off.append("is24:")
+    if not off:
+        return
+    prefixes = tuple(off)
+    for key in ("seen", "listings"):
+        node = st.get(key)
+        if isinstance(node, dict):
+            for k in list(node):
+                if str(k).startswith(prefixes):
+                    node.pop(k, None)
+
+
 async def _ingest(http, cfg, st, ads, first, pushed, dl=None):
     cat = st.setdefault("listings", {})
     dl = dl or portals.NULL_DL
@@ -1076,11 +1125,19 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None):
             continue
         if not matches(ad, filters, cfg, pre=True):
             continue
+        dup_keys = ["u:" + _canon_url(ad.url)]
+        fp = _fp_key(ad)
+        if fp:
+            dup_keys.append(fp)
+        if any(k in st["seen"] for k in dup_keys):
+            continue
         await _enrich_wbs(http, cfg, st, ad, dl, budget)
         if not matches(ad, filters, cfg):
             continue
         now = int(time.time())
         st["seen"][ad.key] = now
+        for k in dup_keys:
+            st["seen"].setdefault(k, now)
         cat[ad.key] = {
             "key": ad.key, "source": ad.source, "title": ad.title,
             "url": ad.url, "price": ad.price, "size": ad.size,
@@ -1111,6 +1168,7 @@ async def run_cycle(http, cfg, st, dl) -> int:
     pushed = 0
     scanned = 0
     prune_portal_state(st)
+    prune_disabled_sources(st, cfg)
     stats = st.setdefault("portal_stats", {})
 
     for name, fetcher in FETCHERS.items():
@@ -1212,6 +1270,7 @@ async def cmd_list(http, cfg, chat_id: int, st: dict, rest: str):
     except ValueError:
         limit = 10
     limit = max(1, min(limit, 50))
+    prune_disabled_sources(st, cfg)
     all_rows = st.get("listings") or {}
     rows = _catalog_rows(st, limit)
     if not rows:
@@ -1345,7 +1404,7 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
         ok = sum(1 for n in enabled
                  if (pstats.get(n) or {}).get("status") == "ok")
         await send(http, cfg, chat_id,
-                   f"в базе: {len(st['seen'])} объявлений\n"
+                   f"в базе: {_real_seen_count(st)} объявлений\n"
                    f"подписчиков: {len(st['subs'])}\n"
                    f"площадок вкл: {len(enabled)}, ok: {ok}\n"
                    f"последний прогон: {when}")

@@ -1,7 +1,7 @@
 {
   "portals": {
     "degewo": {
-      "enabled": false,
+      "enabled": true,
       "kind": "html",
       "developer": "degewo",
       "home": "https://www.degewo.de/",
@@ -22,7 +22,7 @@
       "delay": 1.2
     },
     "howoge": {
-      "enabled": false,
+      "enabled": true,
       "kind": "json",
       "developer": "HOWOGE",
       "home": "https://www.howoge.de/",
@@ -41,6 +41,7 @@
         "district": "district",
         "body": "notice"
       },
+      "body_extra": ["wbs"],
       "headers": {
         "X-Requested-With": "XMLHttpRequest",
         "Accept": "application/json"
@@ -48,7 +49,7 @@
       "delay": 0.5
     },
     "wbm": {
-      "enabled": false,
+      "enabled": true,
       "kind": "html",
       "developer": "WBM",
       "home": "https://www.wbm.de/",
@@ -71,19 +72,19 @@
       "delay": 1.2
     },
     "gesobau": {
-      "enabled": false,
+      "enabled": true,
       "kind": "html",
       "developer": "GESOBAU",
       "home": "https://www.gesobau.de/",
       "url": "https://www.gesobau.de/mieten/wohnungssuche.html",
       "url_candidates": [],
-      "pages": 2,
-      "page_url": "https://www.gesobau.de/mieten/wohnungssuche.html?page={page}",
-      "card": "article|div.immobilie|li.objekt|div.teaser|div.card",
-      "link": "a[href]",
-      "href_re": "/(immobilie|wohnungssuche|objekt)[^\"']*\\d",
+      "pages": 1,
+      "page_url": "",
+      "card": "article.basicTeaser.apartment",
+      "link": "a[href*='/wohnungssuche/detailseite/']",
+      "href_re": "/wohnungssuche/detailseite/",
       "ignore_href_re": "/(wohnungssuche)/?$",
-      "id_re": "([0-9]{4,})",
+      "id_re": "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
       "title": "h2|h3|h4",
       "price": ".preis|.price",
       "size": ".flaeche|.area",
@@ -92,11 +93,11 @@
       "delay": 1.2
     },
     "gewobag": {
-      "enabled": false,
+      "enabled": true,
       "kind": "html",
       "developer": "Gewobag",
       "home": "https://www.gewobag.de/",
-      "url": "https://www.gewobag.de/fuer-mietinteressentinnen/mietangebote/wohnung/",
+      "url": "https://www.gewobag.de/fuer-mietinteressentinnen/mietangebote/wohnung/?rental_search=1",
       "url_candidates": [],
       "pages": 1,
       "page_url": "",
@@ -113,25 +114,48 @@
       "delay": 1.2
     },
     "stadtundland": {
-      "enabled": false,
-      "kind": "html",
+      "enabled": true,
+      "kind": "json",
       "developer": "Stadt und Land",
       "home": "https://www.stadtundland.de/",
-      "url": "https://www.stadtundland.de/wohnungssuche",
+      "url": "https://d2396ha8oiavw0.cloudfront.net/sul-main/immoSearch",
       "url_candidates": [],
+      "method": "POST",
+      "post_json": {
+        "site": "stadtundland",
+        "provider": "wohnungshelden",
+        "cat": "wohnung",
+        "type": "miete_pacht",
+        "offset": 0,
+        "limit": 50
+      },
+      "headers": {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Origin": "https://www.stadtundland.de",
+        "Referer": "https://www.stadtundland.de/wohnungssuche"
+      },
       "pages": 1,
       "page_url": "",
-      "card": "article|div.immobilie|li.objekt|div.teaser|div.card",
-      "link": "a[href*='/wohnungssuche/']",
-      "href_re": "/wohnungssuche/\\d+",
-      "ignore_href_re": "/(immobiliensuche|wohnungssuche)/?$",
-      "id_re": "wohnungssuche/([\\w%/-]+)",
-      "title": "h2|h3|h4",
-      "price": ".preis|.price",
-      "size": ".flaeche|.area",
-      "rooms": ".zimmer|.rooms",
-      "district": ".ort|.lage|.adresse",
-      "delay": 1.2
+      "items": "data",
+      "map": {
+        "id": "details.immoNumber",
+        "title": "headline",
+        "price": "costs.warmRent",
+        "size": "details.livingSpace",
+        "rooms": "details.rooms",
+        "district": "address.precinct",
+        "body": "headline"
+      },
+      "url_tpl": "https://www.stadtundland.de/wohnungssuche/{id}",
+      "skip_flags": ["details.seniorsFriendly"],
+      "body_extra": [
+        "address.street",
+        "address.house_number",
+        "address.postal_code",
+        "details.immoSubType"
+      ],
+      "delay": 0.5
     }
   }
 }

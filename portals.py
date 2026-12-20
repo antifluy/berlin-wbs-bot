@@ -25,7 +25,7 @@ import random
 import re
 import unicodedata
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -552,12 +552,18 @@ def _json_ads(name: str, items: list, p: dict, page_url: str) -> list[dict]:
     for it in items:
         if not isinstance(it, dict):
             continue
+        if any(_walk(it, f) for f in (p.get("skip_flags") or []) if f):
+            continue
 
         def g(field):
             path = m.get(field) or ""
             return _walk(it, path) if path else None
 
+        ident = g("id")
         link = g("url")
+        tpl = p.get("url_tpl") or ""
+        if not link and tpl and ident not in (None, ""):
+            link = str(tpl).format(id=quote(str(ident), safe=""))
         if not link:
             continue
         url = urljoin(page_url, str(link))
@@ -566,11 +572,17 @@ def _json_ads(name: str, items: list, p: dict, page_url: str) -> list[dict]:
         title = str(g("title") or "Immobilie")
         district = str(g("district") or "") or "Berlin"
         body = str(g("body") or "")
+        extra = []
+        for f in p.get("body_extra") or []:
+            val = _walk(it, f) if f else None
+            if val not in (None, ""):
+                extra.append(f"{f.split('.')[-1]}: {val}")
+        if extra:
+            body = (body + " " + " ".join(extra)).strip()
         raw_price = g("price")
         price = _num(raw_price, int) if raw_price is not None else None
         if price is None:
             price = _euro(str(raw_price or ""))
-        ident = g("id")
         if ident in (None, ""):
             ident = hashlib.sha1(url.encode()).hexdigest()[:12]
         out.append({
@@ -630,9 +642,15 @@ async def _fetch_one(http, name: str, base_url: str, p: dict,
             url = str(tpl).format(page=page)
         text = None
         try:
-            r = await http.get(url, headers=headers,
-                               timeout=dl.timeout(REQUEST_TIMEOUT),
-                               follow_redirects=True)
+            if (p.get("method") or "GET").upper() == "POST":
+                r = await http.post(url, headers=headers,
+                                    json=p.get("post_json") or {},
+                                    timeout=dl.timeout(REQUEST_TIMEOUT),
+                                    follow_redirects=True)
+            else:
+                r = await http.get(url, headers=headers,
+                                   timeout=dl.timeout(REQUEST_TIMEOUT),
+                                   follow_redirects=True)
             if r.status_code != 200:
                 raise PortalError(f"{name} HTTP {r.status_code} ({url})")
             text = r.text
