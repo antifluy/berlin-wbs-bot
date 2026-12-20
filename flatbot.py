@@ -17,6 +17,7 @@ import hashlib
 import html
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -46,6 +47,9 @@ MAX_LISTINGS = 150
 REQUEST_TIMEOUT = 15
 LOOP_MAX_SEC = int(os.environ.get("LOOP_MAX_SEC", "19500"))
 LOOP_POLL_WAIT = 15
+ALERT_COOLDOWN = 6 * 3600
+REMOVE_PUSH_LIMIT = 8
+GEO_KEEP_DAYS = 180
 
 DEFAULTS = {
     "bot_token": "",
@@ -56,7 +60,8 @@ DEFAULTS = {
     "wbs_level": 100,
     "pages": {"inberlinwohnen": 2, "kleinanzeigen": 2, "wggesucht": 1},
     "sources": {"inberlinwohnen": True, "kleinanzeigen": True,
-                "wggesucht": False, "immoscout": False},
+                "wggesucht": False, "immoscout": False,
+                "immowelt": True, "ohne_makler": True},
     "filters": {
         "min_rent_warm": 0,
         "max_rent_warm": 650,
@@ -66,6 +71,8 @@ DEFAULTS = {
         "max_size_m2": 50,
         "require_price": True,
         "districts": [],
+        "priority_districts": [],
+        "max_walk_min_to_metro": 0,
         "exclude_wg": True,
         "wbs_ok_only": True,
         "min_jobcenter_chance": "medium",
@@ -103,6 +110,8 @@ SETTABLE = {
     "filters.wbs_ok_only": bool,
     "filters.min_jobcenter_chance": str,
     "filters.districts": list,
+    "filters.priority_districts": list,
+    "filters.max_walk_min_to_metro": int,
     "filters.exclude_keywords": list,
     "filters.require_keywords": list,
 }
@@ -118,9 +127,12 @@ HELP = (
     "/portal degewo off — включить/выключить площадку\n"
     "/portal degewo reset — забыть запомненный URL площадки\n"
     "/now — прогнать проверку сразу\n"
-    "/list — список найденных квартир (ссылка, застройщик, площадь, цена, улица)\n"
+    "/list — список найденных квартир (кнопки «Скрыть» и «Ещё»)\n"
     "/list 25 — показать больше квартир из списка\n"
     "/wbs — требования WBS 100 и лимиты Jobcenter\n"
+    "/limit — лимиты Jobcenter и текущий порог цены\n"
+    "/set filters.priority_districts Mitte,Friedrichshain — приоритетные районы\n"
+    "/set filters.max_walk_min_to_metro 10 — отсев дальше N минут пешком до метро\n"
     "/pause, /resume\n"
     "/stats\n"
     "/stop — отписаться"
@@ -206,6 +218,9 @@ def load_state() -> dict:
     st.setdefault("portal_urls", {})
     st.setdefault("listings", {})
     st.setdefault("wbs_cache", {})
+    st.setdefault("geo_cache", {})
+    st.setdefault("alerts", {})
+    st.setdefault("hidden", {})
     st.setdefault("last_run", 0)
     if not isinstance(st["seen"], dict):
         st["seen"] = {}
@@ -213,6 +228,12 @@ def load_state() -> dict:
         st["listings"] = {}
     if not isinstance(st["wbs_cache"], dict):
         st["wbs_cache"] = {}
+    if not isinstance(st["geo_cache"], dict):
+        st["geo_cache"] = {}
+    if not isinstance(st["alerts"], dict):
+        st["alerts"] = {}
+    if not isinstance(st["hidden"], dict):
+        st["hidden"] = {}
     prune_portal_state(st)
     return st
 
@@ -255,6 +276,11 @@ def save_state(st: dict):
                             key=lambda kv: (kv[1] or {}).get("ts", 0),
                             reverse=True)
             st["listings"] = dict(newest[:MAX_LISTINGS])
+    gc = st.get("geo_cache")
+    if isinstance(gc, dict):
+        gcut = int(time.time()) - GEO_KEEP_DAYS * 86400
+        st["geo_cache"] = {k: v for k, v in gc.items()
+                           if int((v or {}).get("ts") or 0) >= gcut}
     tmp = STATE_PATH.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(st, ensure_ascii=False, separators=(",", ":")),
                    encoding="utf-8")
@@ -297,12 +323,16 @@ class Ad:
     wbs: str = ""            # "none" | "required" | "unknown" | ""
     wbs_label: str = ""      # e.g. "WBS 160–220"
     wbs_special: bool = False
+    metro_min: int | None = None
+    metro_station: str = ""
 
 
 SOURCE_NAMES = {
     "kleinanzeigen": "Kleinanzeigen",
     "wggesucht": "WG-Gesucht",
     "immoscout": "ImmobilienScout24",
+    "immowelt": "Immowelt",
+    "ohne_makler": "Ohne-Makler",
 }
 
 
@@ -328,9 +358,15 @@ def _size_rooms(text: str) -> tuple[float | None, float | None]:
     m = re.search(r"(\d+(?:[.,]\d+)?)\s*m²", text)
     if m:
         size = float(m.group(1).replace(",", "."))
-    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:Zimmer|Zi\.)", text, re.I)
+    m = (re.search(r"(\d+(?:[.,]\d+)?)\s*-?\s*(?:Zimmer|Zi\.)", text, re.I)
+         or re.search(r"Zimmer\s*:?\s*(\d+(?:[.,]\d+)?)", text, re.I))
     if m:
         rooms = float(m.group(1).replace(",", "."))
+    if size is None:
+        m = re.search(r"\b(\d+)\s+(\d+(?:[.,]\d+)?)\s*m²", text)
+        if m:
+            rooms = rooms if rooms is not None else float(m.group(1))
+            size = float(m.group(2).replace(",", "."))
     return size, rooms
 
 
@@ -389,6 +425,113 @@ async def kleinanzeigen(http, cfg, dl) -> list[Ad]:
                 developer=SOURCE_NAMES["kleinanzeigen"],
             ))
         await asyncio.sleep(1.0 + random.random())
+    return out
+
+
+IMMOWELT_URL = ("https://www.immowelt.de/suche/mieten/wohnung/"
+                "berlin/berlin-10115/ad08de8634")
+OHNE_MAKLER_URL = "https://www.ohne-makler.net/immobilien/wohnung-mieten/berlin/"
+
+
+async def immowelt(http, cfg, dl) -> list[Ad]:
+    """Immowelt Berlin search page: cards carry price, rooms, size and address."""
+    r = await http.get(IMMOWELT_URL, headers=BASE_HEADERS,
+                       timeout=dl.timeout(25), follow_redirects=True)
+    if r.status_code != 200:
+        raise SourceError(f"immowelt HTTP {r.status_code}")
+    soup = BeautifulSoup(r.text, "html.parser")
+    out: list[Ad] = []
+    seen: set[str] = set()
+    cards = soup.select('[data-testid="serp-core-classified-card-testid"]')
+    if not cards:
+        cards = soup.select('a[href*="/expose/"]')
+    for card in cards:
+        a = card if card.name == "a" else card.select_one('a[href*="/expose/"]')
+        if a is None:
+            continue
+        href = a.get("href") or ""
+        m = re.search(r"/expose/([0-9a-fA-F-]{8,})", href)
+        if not m or m.group(1) in seen:
+            continue
+        seen.add(m.group(1))
+        title_attr = a.get("title") or ""
+        body = card.get_text(" ", strip=True)
+        price = _euro(title_attr) or _euro(body)
+        size, rooms = _size_rooms(title_attr)
+        if size is None or rooms is None:
+            s2, r2 = _size_rooms(body)
+            size = size if size is not None else s2
+            rooms = rooms if rooms is not None else r2
+        title = re.sub(r"^Wohnung zur Miete\s*-\s*Berlin\s*-\s*[\d.,]+\s*€\s*-\s*",
+                       "", title_attr).strip()
+        if not title:
+            title = body[:100]
+        street = None
+        district = None
+        m2 = re.search(r"([A-ZÄÖÜ][^·]{3,70}?\s+\d+[a-zA-Z]?)\s*,\s*"
+                       r"([A-ZÄÖÜ][\wÄÖÜäöüß-]+)\s*,\s*Berlin\s*\((\d{5})\)",
+                       body)
+        if m2:
+            street = portals.extract_street(m2.group(1)) or m2.group(1).strip()
+            district = f"{m2.group(3)} {m2.group(2)}"
+        if not street:
+            street = portals.extract_street(f"{title_attr} {body}")
+        if not district:
+            district = _district(body) or "Berlin"
+        out.append(Ad(
+            key=f"iw:{m.group(1)}",
+            source="immowelt",
+            title=title[:180],
+            url=urljoin("https://www.immowelt.de", href),
+            price=price,
+            size=size,
+            rooms=rooms,
+            district=district,
+            body=body[:4000],
+            street=street,
+            developer=SOURCE_NAMES["immowelt"],
+        ))
+    return out
+
+
+async def ohne_makler(http, cfg, dl) -> list[Ad]:
+    """Ohne-Makler Berlin private rental list (HTML cards, no login)."""
+    r = await http.get(OHNE_MAKLER_URL, headers=BASE_HEADERS,
+                       timeout=dl.timeout(25), follow_redirects=True)
+    if r.status_code != 200:
+        raise SourceError(f"ohne-makler HTTP {r.status_code}")
+    soup = BeautifulSoup(r.text, "html.parser")
+    out: list[Ad] = []
+    seen: set[str] = set()
+    for a in soup.select("a[href]"):
+        href = a.get("href") or ""
+        m = re.fullmatch(r"/immobilie/(\d+)/", href)
+        if not m or m.group(1) in seen:
+            continue
+        body = a.get_text(" ", strip=True)
+        if "€" not in body:
+            continue
+        seen.add(m.group(1))
+        price = _euro(body)
+        size, rooms = _size_rooms(body)
+        title = re.sub(r"^\s*[\d.,]+\s*€\s*", "", body).strip()
+        title = re.split(r"\s+(?:1\d{4})\s+Berlin", title)[0].strip() or title
+        m3 = re.search(r"(1\d{4})\s+Berlin(?:\s*\(([^)]+)\))?", body)
+        district = (f"{m3.group(1)} {m3.group(2)}" if m3 and m3.group(2)
+                    else (m3.group(1) + " Berlin" if m3 else (_district(body) or "Berlin")))
+        out.append(Ad(
+            key=f"om:{m.group(1)}",
+            source="ohne_makler",
+            title=title[:180],
+            url=urljoin("https://www.ohne-makler.net", href),
+            price=price,
+            size=size,
+            rooms=rooms,
+            district=district,
+            body=body[:4000],
+            street=portals.extract_street(f"{title} {body}"),
+            developer=SOURCE_NAMES["ohne_makler"],
+        ))
     return out
 
 
@@ -639,6 +782,8 @@ async def inberlinwohnen(http, cfg, dl) -> list[Ad]:
 FETCHERS = {
     "inberlinwohnen": inberlinwohnen,
     "kleinanzeigen": kleinanzeigen,
+    "immowelt": immowelt,
+    "ohne_makler": ohne_makler,
     "wggesucht": wggesucht,
     "immoscout": immoscout,
 }
@@ -771,6 +916,8 @@ def jobcenter_chance(ad: Ad, cfg: dict | None = None) -> tuple[str, str]:
     else:
         level = "no"
     note = f"лимит {round(limit)} €, {h} чел." + (", WBS-жильё" if social else "")
+    if warm > limit:
+        note += f", выше на {round(warm - limit)} €"
     if ad.size and ad.size > 50 * h:
         if level == "high":
             level = "medium"
@@ -829,6 +976,9 @@ def matches(ad: Ad, f: dict, cfg: dict | None = None, pre: bool = False) -> bool
 
     if pre:
         return True
+    max_walk = int(f.get("max_walk_min_to_metro") or 0)
+    if max_walk and ad.metro_min is not None and ad.metro_min > max_walk:
+        return False
     if f.get("wbs_ok_only", True):
         ok, _ = wbs_fit(ad)
         if not ok:
@@ -861,11 +1011,13 @@ async def tg_call(http, token: str, method: str, _timeout: float = 45, **params)
     raise RuntimeError(f"{method}: retries exhausted")
 
 
-async def send(http, cfg, chat_id: int, text: str):
+async def send(http, cfg, chat_id: int, text: str, reply_markup: dict | None = None):
+    params = dict(chat_id=chat_id, text=text, parse_mode="HTML",
+                  disable_web_page_preview=False)
+    if reply_markup:
+        params["reply_markup"] = reply_markup
     try:
-        await tg_call(http, cfg["bot_token"], "sendMessage",
-                      chat_id=chat_id, text=text, parse_mode="HTML",
-                      disable_web_page_preview=False)
+        await tg_call(http, cfg["bot_token"], "sendMessage", **params)
     except Exception as exc:
         log.warning("send to %s failed: %s", chat_id, exc)
 
@@ -928,6 +1080,14 @@ def render(ad: Ad, index: int | None = None, cfg: dict | None = None) -> str:
         lines.append(f"🚪 Комнат: {_num_fmt(ad.rooms)}")
     if district:
         lines.append(f"🗺 Район: {html.escape(district)}")
+    if _priority_of(ad, cfg):
+        lines.append("⭐ Приоритетный район")
+    if getattr(ad, "metro_min", None) is not None:
+        st_name = getattr(ad, "metro_station", "") or ""
+        metro = f"🚇 До метро: ~{ad.metro_min} мин"
+        if st_name:
+            metro += f" ({html.escape(st_name)})"
+        lines.append(metro)
     _, wbs_text = wbs_fit(ad)
     lines.append(f"📄 WBS: {html.escape(wbs_text)}")
     level, note = jobcenter_chance(ad, cfg or {})
@@ -939,21 +1099,51 @@ def render(ad: Ad, index: int | None = None, cfg: dict | None = None) -> str:
     return "\n".join(lines)
 
 
-async def broadcast(http, cfg, st, text: str):
+async def broadcast(http, cfg, st, text: str, reply_markup: dict | None = None):
     for chat_id in list(st["subs"]):
-        await send(http, cfg, chat_id, text)
+        await send(http, cfg, chat_id, text, reply_markup=reply_markup)
         await asyncio.sleep(0.4)
 
 
-def _catalog_rows(st: dict, limit: int) -> list[dict]:
+def _page_keyboard(keys: list[str], next_offset: int | None = None) -> dict | None:
+    rows: list[list[dict]] = []
+    for i, key in enumerate(keys):
+        if not key or len("hide|" + str(key)) > 64:
+            continue
+        rows.append([{"text": f"🙈 Скрыть {i + 1}" if len(keys) > 1 else "🙈 Скрыть",
+                      "callback_data": "hide|" + str(key)}])
+    if next_offset is not None:
+        rows.append([{"text": "Ещё ➡️", "callback_data": f"more|{next_offset}"}])
+    return {"inline_keyboard": rows} if rows else None
+
+
+def _priority_of(obj, cfg: dict | None) -> bool:
+    names = [str(d).strip() for d in (((cfg or {}).get("filters") or {})
+                                     .get("priority_districts") or []) if str(d).strip()]
+    if not names:
+        return False
+    if isinstance(obj, dict):
+        vals = [obj.get("district"), obj.get("body"), obj.get("title")]
+    else:
+        vals = [getattr(obj, "district", ""), getattr(obj, "body", ""),
+                getattr(obj, "title", "")]
+    loc = _fold(" ".join(str(x) for x in vals if x))
+    return any(_fold(n) in loc for n in names)
+
+
+def _catalog_rows(st: dict, limit: int, cfg: dict | None = None) -> list[dict]:
     all_rows = st.get("listings") or {}
-    return sorted(all_rows.values(), key=lambda r: (r or {}).get("ts") or 0,
-                  reverse=True)[:limit]
+    rows = [r for r in all_rows.values()
+            if isinstance(r, dict) and not r.get("removed")]
+    rows.sort(key=lambda r: ((_priority_of(r, cfg)), r.get("ts") or 0),
+              reverse=True)
+    return rows[:limit]
 
 
-def _catalog_chunks(cfg: dict, rows: list[dict], head: str) -> list[str]:
-    chunks: list[str] = []
+def _catalog_chunks(cfg: dict, rows: list[dict], head: str) -> list[tuple[str, list[str]]]:
+    chunks: list[tuple[str, list[str]]] = []
     cur = head
+    keys: list[str] = []
     shown = 0
     for row in rows:
         ads = _to_ads([row])
@@ -962,31 +1152,58 @@ def _catalog_chunks(cfg: dict, rows: list[dict], head: str) -> list[str]:
         shown += 1
         card = render(ads[0], index=shown, cfg=cfg)
         if len(cur) + len(card) + 2 > 3800 and cur != head:
-            chunks.append(cur)
+            chunks.append((cur, keys))
             cur = card
+            keys = [ads[0].key]
         else:
             cur = cur + "\n\n" + card
+            keys.append(ads[0].key)
     if cur != head:
-        chunks.append(cur)
+        chunks.append((cur, keys))
     return chunks
+
+
+async def _send_catalog_page(http, cfg, st, chat_id: int, offset: int,
+                             limit: int, head: str | None = None,
+                             allow_more: bool = True) -> int:
+    all_rows = _catalog_rows(st, 10000, cfg)
+    page = all_rows[offset:offset + limit]
+    if not page:
+        await send(http, cfg, chat_id, "Больше квартир в списке нет.")
+        return 0
+    if head is None:
+        head = (f"Найдено под фильтры: {len(all_rows)}. "
+                f"Показываю {offset + 1}–{offset + len(page)}.")
+    chunks = _catalog_chunks(cfg, page, head)
+    total = len(all_rows)
+    for idx, (text, keys) in enumerate(chunks):
+        nxt = None
+        if allow_more and idx == len(chunks) - 1 and offset + limit < total:
+            nxt = offset + limit
+        await send(http, cfg, chat_id, text, reply_markup=_page_keyboard(keys, nxt))
+        await asyncio.sleep(0.4)
+    return len(chunks)
 
 
 async def send_digest(http, cfg, st) -> int:
     """Send the found-flat list to subscribers once after the first full scan."""
-    all_rows = st.get("listings") or {}
-    rows = _catalog_rows(st, 50)
+    all_rows = [r for r in (st.get("listings") or {}).values()
+                if isinstance(r, dict) and not r.get("removed")]
+    rows = _catalog_rows(st, 50, cfg)
     if not rows:
         st["ibw_digest_sent"] = True
         return 0
     head = (f"Первый полный скан завершён. Под фильтры подходит: {len(all_rows)}. "
             f"Показываю последние {len(rows)}.")
     chunks = _catalog_chunks(cfg, rows, head)
+    n = 0
     for chat_id in list(st.get("subs") or []):
-        for chunk in chunks:
-            await send(http, cfg, chat_id, chunk)
+        for text, keys in chunks:
+            await send(http, cfg, chat_id, text, reply_markup=_page_keyboard(keys))
             await asyncio.sleep(0.4)
+            n += 1
     st["ibw_digest_sent"] = True
-    return len(chunks)
+    return n
 
 
 # ---------------------------------------------------------------- cycle
@@ -996,7 +1213,7 @@ def _to_ads(rows: list[dict]) -> list[Ad]:
     become None, unknown keys are dropped, so Ad(**row) can never TypeError."""
     fields = ("key", "source", "title", "url", "price", "size", "rooms",
               "district", "body", "street", "developer", "cold", "extras",
-              "wbs", "wbs_label", "wbs_special")
+              "wbs", "wbs_label", "wbs_special", "metro_min", "metro_station")
     out = []
     for row in rows:
         kw = {k: row.get(k) for k in fields}
@@ -1008,6 +1225,12 @@ def _to_ads(rows: list[dict]) -> list[Ad]:
         kw["wbs"] = str(kw.get("wbs") or "")
         kw["wbs_label"] = str(kw.get("wbs_label") or "")
         kw["wbs_special"] = bool(kw.get("wbs_special"))
+        try:
+            kw["metro_min"] = (int(kw["metro_min"])
+                                if kw.get("metro_min") is not None else None)
+        except (TypeError, ValueError):
+            kw["metro_min"] = None
+        kw["metro_station"] = str(kw.get("metro_station") or "")
         if not kw["url"].startswith("http"):
             continue
         if not kw.get("street"):
@@ -1017,6 +1240,90 @@ def _to_ads(rows: list[dict]) -> list[Ad]:
             kw["developer"] = SOURCE_NAMES.get(kw["source"])
         out.append(Ad(**kw))
     return out
+
+
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+VBB_NEARBY_URL = "https://v6.vbb.transport.rest/locations/nearby"
+GEO_HEADERS = {"User-Agent": "berlin-wbs-bot/1.0 (https://github.com/antifluy/berlin-wbs-bot)"}
+
+
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = p2 - p1
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+async def _metro_lookup(http, street: str, dl) -> dict | None:
+    """Street -> nearest U/S-Bahn station walking minutes via OSM (cached)."""
+    q = f"{street}, Berlin, Germany"
+    r = await http.get(NOMINATIM_URL, params={"format": "json", "limit": 1, "q": q},
+                       headers=GEO_HEADERS, timeout=dl.timeout(10))
+    if r.status_code != 200:
+        return None
+    data = r.json() or []
+    if not data:
+        return None
+    lat, lon = float(data[0]["lat"]), float(data[0]["lon"])
+    try:
+        rr = await http.get(VBB_NEARBY_URL,
+                            params={"latitude": lat, "longitude": lon,
+                                    "results": 100, "distance": 1500},
+                            headers=GEO_HEADERS, timeout=dl.timeout(12))
+        if rr.status_code == 200:
+            stops = rr.json() or []
+            best = None
+            for s in stops:
+                prod = s.get("products") or {}
+                if not (prod.get("subway") or prod.get("suburban")):
+                    continue
+                dist = s.get("distance")
+                if dist is None:
+                    loc = s.get("location") or {}
+                    if loc.get("latitude") is None or loc.get("longitude") is None:
+                        continue
+                    dist = _haversine_m(lat, lon, float(loc["latitude"]),
+                                        float(loc["longitude"]))
+                name = re.sub(r"\s*\(Berlin\)$", "", str(s.get("name") or ""))
+                if best is None or float(dist) < best[0]:
+                    best = (float(dist), name)
+            if best is None:
+                return {"min": None, "station": "", "ts": int(time.time())}
+            minutes = max(1, int(round(best[0] / 80.0)))
+            return {"min": minutes, "station": best[1], "ts": int(time.time())}
+    except Exception as exc:
+        log.info("vbb nearby failed: %s", str(exc)[:80])
+    return None
+
+
+async def _enrich_geo(http, cfg, st, ad: Ad, dl, budget: list[int]):
+    if not ad.street:
+        return
+    cache = st.setdefault("geo_cache", {})
+    key = ad.street.strip().lower()
+    hit = cache.get(key)
+    if isinstance(hit, dict):
+        if hit.get("min") is not None:
+            ad.metro_min = int(hit["min"])
+            ad.metro_station = str(hit.get("station") or "")
+        return
+    if budget[0] <= 0 or dl.expired() or dl.left() < 25:
+        return
+    budget[0] -= 1
+    geo = None
+    try:
+        geo = await _metro_lookup(http, ad.street, dl)
+    except Exception as exc:
+        log.info("geo lookup failed %s: %s", ad.street, str(exc)[:80])
+    if geo is not None:
+        cache[key] = {"min": geo.get("min"), "station": geo.get("station") or "",
+                      "ts": int(time.time())}
+        if geo.get("min") is not None:
+            ad.metro_min = int(geo["min"])
+            ad.metro_station = str(geo.get("station") or "")
+    await asyncio.sleep(1.0)
 
 
 async def _enrich_wbs(http, cfg, st, ad: Ad, dl, budget: list[int]):
@@ -1104,6 +1411,10 @@ def prune_disabled_sources(st: dict, cfg: dict) -> None:
         off.append("ka:")
     if not sources.get("immoscout"):
         off.append("is24:")
+    if not sources.get("immowelt"):
+        off.append("iw:")
+    if not sources.get("ohne_makler"):
+        off.append("om:")
     if not off:
         return
     prefixes = tuple(off)
@@ -1115,13 +1426,89 @@ def prune_disabled_sources(st: dict, cfg: dict) -> None:
                     node.pop(k, None)
 
 
-async def _ingest(http, cfg, st, ads, first, pushed, dl=None):
+def _alert_allowed(st: dict, key: str, cooldown: int) -> bool:
+    alerts = st.setdefault("alerts", {})
+    now = int(time.time())
+    if now - int(alerts.get(key) or 0) < cooldown:
+        return False
+    alerts[key] = now
+    return True
+
+
+async def send_alert(http, cfg, st, text: str, key: str = "alert",
+                     cooldown: int = ALERT_COOLDOWN, force: bool = False) -> int:
+    if not force and not _alert_allowed(st, key, cooldown):
+        return 0
+    n = 0
+    for chat_id in list(st.get("subs") or []):
+        await send(http, cfg, chat_id, text)
+        await asyncio.sleep(0.4)
+        n += 1
+    return n
+
+
+async def _mark_removed(http, cfg, st, name, ads, pushed, dl):
+    """A portal returned its full list: rows of this portal that vanished are
+    reported once as removed."""
+    present = {a.key for a in ads}
+    cat = st.get("listings") or {}
+    now = int(time.time())
+    gone = 0
+    for key, row in list(cat.items()):
+        if key in present or not isinstance(row, dict):
+            continue
+        if row.get("source") != name or row.get("removed"):
+            continue
+        row["removed"] = now
+        gone += 1
+        a = _to_ads([row])
+        if a and pushed < MAX_PUSH_PER_RUN and gone <= REMOVE_PUSH_LIMIT:
+            pushed += 1
+            text = "🔴 <b>Снята с сайта:</b>\n\n" + render(a[0], cfg=cfg)
+            await broadcast(http, cfg, st, text)
+            await asyncio.sleep(0.3)
+    if gone:
+        log.info("portal %s: %d listing(s) removed", name, gone)
+    return pushed
+
+
+async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
     cat = st.setdefault("listings", {})
     dl = dl or portals.NULL_DL
     filters = cfg.get("filters") or {}
     budget = [60 if first else 8]
+    geo_budget = geo_budget if geo_budget is not None else [20 if first else 6]
+    silent = first and cfg.get("silent_first_run", True)
     for ad in ads:
         if ad.key in st["seen"]:
+            existing = cat.get(ad.key)
+            if (isinstance(existing, dict) and not existing.get("removed")
+                    and ad.price and existing.get("price")
+                    and int(ad.price) < int(existing["price"])):
+                old = existing["price"]
+                ad.wbs = ad.wbs or str(existing.get("wbs") or "")
+                ad.wbs_label = ad.wbs_label or str(existing.get("wbs_label") or "")
+                ad.wbs_special = bool(ad.wbs_special or existing.get("wbs_special"))
+                if existing.get("metro_min") is not None and ad.metro_min is None:
+                    ad.metro_min = int(existing["metro_min"])
+                    ad.metro_station = str(existing.get("metro_station") or "")
+                now = int(time.time())
+                existing.update({
+                    "price": ad.price,
+                    "cold": ad.cold if ad.cold is not None else existing.get("cold"),
+                    "extras": ad.extras if ad.extras is not None else existing.get("extras"),
+                    "body": ad.body[:300], "wbs": ad.wbs,
+                    "wbs_label": ad.wbs_label, "wbs_special": ad.wbs_special,
+                    "metro_min": ad.metro_min, "metro_station": ad.metro_station,
+                    "ts": now,
+                })
+                if not silent and pushed < MAX_PUSH_PER_RUN:
+                    pushed += 1
+                    text = (f"💶 <b>Цена снижена: {old} € → {ad.price} €</b>\n\n"
+                            + render(ad, cfg=cfg))
+                    await broadcast(http, cfg, st, text,
+                                    reply_markup=_page_keyboard([ad.key]))
+                    await asyncio.sleep(0.3)
             continue
         if not matches(ad, filters, cfg, pre=True):
             continue
@@ -1132,6 +1519,7 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None):
         if any(k in st["seen"] for k in dup_keys):
             continue
         await _enrich_wbs(http, cfg, st, ad, dl, budget)
+        await _enrich_geo(http, cfg, st, ad, dl, geo_budget)
         if not matches(ad, filters, cfg):
             continue
         now = int(time.time())
@@ -1145,6 +1533,7 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None):
             "street": ad.street, "developer": ad.developer,
             "cold": ad.cold, "extras": ad.extras, "wbs": ad.wbs,
             "wbs_label": ad.wbs_label, "wbs_special": bool(ad.wbs_special),
+            "metro_min": ad.metro_min, "metro_station": ad.metro_station,
             "ts": now,
         }
         if len(cat) > MAX_LISTINGS:
@@ -1152,13 +1541,14 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None):
                             reverse=True)[:MAX_LISTINGS]
             st["listings"] = dict(newest)
             cat = st["listings"]
-        if first and cfg.get("silent_first_run", True):
+        if silent:
             continue
         if pushed >= MAX_PUSH_PER_RUN:
             log.warning("push cap reached, remainder next run")
             return pushed, True
         pushed += 1
-        await broadcast(http, cfg, st, render(ad, cfg=cfg))
+        await broadcast(http, cfg, st, render(ad, cfg=cfg),
+                        reply_markup=_page_keyboard([ad.key]))
         await asyncio.sleep(0.3)
     return pushed, False
 
@@ -1170,6 +1560,7 @@ async def run_cycle(http, cfg, st, dl) -> int:
     prune_portal_state(st)
     prune_disabled_sources(st, cfg)
     stats = st.setdefault("portal_stats", {})
+    geo_budget = [20 if first else 8]
 
     for name, fetcher in FETCHERS.items():
         if not (cfg.get("sources") or {}).get(name):
@@ -1189,7 +1580,8 @@ async def run_cycle(http, cfg, st, dl) -> int:
         scanned += len(ads)
         log.info("%s: %d ads", name, len(ads))
         silent = first or (full_ibw and cfg.get("silent_first_run", True))
-        pushed, capped = await _ingest(http, cfg, st, ads, silent, pushed, dl)
+        pushed, capped = await _ingest(http, cfg, st, ads, silent, pushed, dl,
+                                       geo_budget)
         if (name == "inberlinwohnen" and st.get("ibw_full_scan")
                 and not st.get("ibw_digest_sent")):
             n = await send_digest(http, cfg, st)
@@ -1233,9 +1625,24 @@ async def run_cycle(http, cfg, st, dl) -> int:
                        "ts": int(time.time()), "url": used}
         scanned += len(ads)
         log.info("portal %s: %d ads from %s", name, len(ads), used)
-        pushed, capped = await _ingest(http, cfg, st, ads, first, pushed)
+        pushed, capped = await _ingest(http, cfg, st, ads, first, pushed, dl,
+                                       geo_budget)
         if capped:
             return pushed
+        pushed = await _mark_removed(http, cfg, st, name, ads, pushed, dl)
+
+    enabled = portals.enabled_names()
+    if enabled and not dl.expired():
+        ok = [n for n in enabled if (stats.get(n) or {}).get("status") == "ok"]
+        if not ok:
+            detail = "; ".join(
+                f"{n}: {(stats.get(n) or {}).get('status', '?')}" for n in enabled)
+            n = await send_alert(
+                http, cfg, st,
+                "⚠️ <b>Все площадки застройщиков не ответили</b>\n"
+                + html.escape(detail[:350]), key="portals")
+            if n:
+                log.warning("portal alert sent: %s", detail[:200])
 
     log.info("done: scanned %d, pushed %d, %.0fs", scanned, pushed,
              RUN_BUDGET_SEC - dl.left())
@@ -1266,21 +1673,16 @@ async def cmd_set(http, cfg, chat_id: int, rest: str):
 
 async def cmd_list(http, cfg, chat_id: int, st: dict, rest: str):
     try:
-        limit = int(rest.strip()) if rest.strip() else 10
+        limit = int(rest.strip()) if rest.strip() else 5
     except ValueError:
-        limit = 10
-    limit = max(1, min(limit, 50))
+        limit = 5
+    limit = max(1, min(limit, 20))
     prune_disabled_sources(st, cfg)
-    all_rows = st.get("listings") or {}
-    rows = _catalog_rows(st, limit)
-    if not rows:
+    if not _catalog_rows(st, 1, cfg):
         await send(http, cfg, chat_id,
                    "Пока пусто: бот ещё не нашёл квартир под фильтры.")
         return
-    head = f"Найдено под фильтры: {len(all_rows)}. Показываю последние {len(rows)}."
-    for chunk in _catalog_chunks(cfg, rows, head):
-        await send(http, cfg, chat_id, chunk)
-        await asyncio.sleep(0.4)
+    await _send_catalog_page(http, cfg, st, chat_id, 0, limit)
 
 
 async def cmd_wbs(http, cfg, chat_id: int):
@@ -1310,7 +1712,67 @@ async def cmd_wbs(http, cfg, chat_id: int):
     await send(http, cfg, chat_id, "<pre>" + html.escape("\n".join(lines)) + "</pre>")
 
 
+async def cmd_limit(http, cfg, chat_id: int):
+    h = max(1, int(cfg.get("household_size") or 1))
+    heat = jc_heat(h)
+    reg = jc_base(h, False) + heat
+    soc = jc_base(h, True) + heat
+    soft = max(reg, soc)
+    f = cfg.get("filters") or {}
+    lines = [
+        f"Лимит Jobcenter, Берлин 2026, {h} чел.:",
+        f"• обычная квартира: {jc_base(h, False):.0f} € + отопление {heat:.0f} € = {reg:.0f} €",
+        f"• соцжильё / WBS: {jc_base(h, True):.0f} € + отопление {heat:.0f} € = {soc:.0f} €",
+        f"• высокий шанс: до {reg:.0f} €",
+        f"• средний шанс: до {soft:.0f} €",
+        f"• низкий шанс: до {soft * 1.05:.0f} € (+5%)",
+        f"• фильтр цены сейчас: до {f.get('max_rent_warm', '—')} € тёплыми",
+        "",
+        "В карточке видно, какой лимит применён и на сколько цена выше.",
+    ]
+    await send(http, cfg, chat_id, "<pre>" + html.escape("\n".join(lines)) + "</pre>")
+
+
+async def _handle_callback(http, cfg, st, cb: dict):
+    cid = ((cb.get("message") or {}).get("chat") or {}).get("id")
+    data = str(cb.get("data") or "")
+    try:
+        await tg_call(http, cfg["bot_token"], "answerCallbackQuery",
+                      callback_query_id=cb.get("id"))
+    except Exception:
+        pass
+    if cid is None:
+        return
+    if data.startswith("hide|"):
+        key = data[5:]
+        row = (st.get("listings") or {}).pop(key, None)
+        if row:
+            now = int(time.time())
+            st.setdefault("seen", {})[key] = now
+            st.setdefault("hidden", {})[key] = now
+        msg = cb.get("message") or {}
+        if msg.get("message_id"):
+            try:
+                await tg_call(http, cfg["bot_token"], "editMessageReplyMarkup",
+                              chat_id=cid, message_id=msg["message_id"],
+                              reply_markup={"inline_keyboard": []})
+            except Exception:
+                pass
+        if row:
+            await send(http, cfg, cid, "🙈 Скрыто. Больше не покажу.")
+    elif data.startswith("more|"):
+        try:
+            off = max(0, int(data.split("|", 1)[1]))
+        except ValueError:
+            off = 0
+        await _send_catalog_page(http, cfg, st, cid, off, 5)
+
+
 async def handle_update(http, cfg, st, upd: dict) -> bool:
+    cb = upd.get("callback_query")
+    if cb:
+        await _handle_callback(http, cfg, st, cb)
+        return False
     msg = upd.get("message")
     if not msg:
         return False
@@ -1344,6 +1806,8 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
         await cmd_list(http, cfg, chat_id, st, rest)
     elif cmd == "/wbs":
         await cmd_wbs(http, cfg, chat_id)
+    elif cmd == "/limit":
+        await cmd_limit(http, cfg, chat_id)
     elif cmd == "/filters":
         await send(http, cfg, chat_id, "<pre>" + html.escape(
             json.dumps(cfg["filters"], indent=2, ensure_ascii=False)) + "</pre>")
@@ -1417,7 +1881,7 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
 
 async def poll_updates(http, cfg, st, wait: int = 0) -> bool:
     params = {"offset": st.get("offset", 0), "timeout": wait,
-              "allowed_updates": ["message"]}
+              "allowed_updates": ["message", "callback_query"]}
     try:
         updates = await tg_call(http, cfg["bot_token"], "getUpdates",
                                 _timeout=wait + 30, **params)
@@ -1485,7 +1949,8 @@ async def loop_mode():
                                  timeout=httpx.Timeout(REQUEST_TIMEOUT)) as http:
         while time.time() - started < LOOP_MAX_SEC:
             before = (st.get("offset"), tuple(st.get("subs") or []),
-                      bool(st.get("paused")))
+                      bool(st.get("paused")), len(st.get("listings") or {}),
+                      len(st.get("hidden") or {}))
             try:
                 force = await poll_updates(http, cfg, st, wait=LOOP_POLL_WAIT)
             except Exception:
@@ -1494,7 +1959,8 @@ async def loop_mode():
             if force:
                 rerun = True
             dirty = before != (st.get("offset"), tuple(st.get("subs") or []),
-                               bool(st.get("paused")))
+                               bool(st.get("paused")), len(st.get("listings") or {}),
+                               len(st.get("hidden") or {}))
             try:
                 if portals.apply_toggles(st):
                     dirty = True
@@ -1542,6 +2008,22 @@ if __name__ == "__main__":
             asyncio.run(portals.probe(args[i + 1] if i + 1 < len(args) else ""))
         elif "--loop" in args:
             asyncio.run(loop_mode())
+        elif "--alert" in args:
+            i = args.index("--alert")
+            text = args[i + 1] if i + 1 < len(args) else "flatbot: ошибка задания"
+
+            async def _alert():
+                cfg = load_config()
+                st = load_state()
+                async with httpx.AsyncClient(
+                        follow_redirects=True,
+                        timeout=httpx.Timeout(REQUEST_TIMEOUT)) as http:
+                    n = await send_alert(http, cfg, st, html.escape(text),
+                                         key="job", cooldown=0, force=True)
+                save_state(st)
+                print("alert sent to", n, "chat(s)")
+
+            asyncio.run(_alert())
         else:
             asyncio.run(one_pass())
     except KeyboardInterrupt:

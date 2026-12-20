@@ -296,9 +296,15 @@ def _size_rooms(text) -> tuple[float | None, float | None]:
     m = re.search(r"(\d+(?:[.,]\d+)?)\s*m²", t)
     if m:
         size = _num(m.group(1))
-    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:Zimmer|Zi\.)", t, re.I)
+    m = (re.search(r"(\d+(?:[.,]\d+)?)\s*-?\s*(?:Zimmer|Zi\.)", t, re.I)
+         or re.search(r"Zimmer\s*:?\s*(\d+(?:[.,]\d+)?)", t, re.I))
     if m:
         rooms = _num(m.group(1))
+    if size is None:
+        m = re.search(r"\b(\d+)\s+(\d+(?:[.,]\d+)?)\s*m²", t)
+        if m:
+            rooms = rooms if rooms is not None else _num(m.group(1))
+            size = _num(m.group(2))
     return size, rooms
 
 

@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Silence watchdog: alerts subscribers in Telegram when the bot is offline
+(longer than 2 hours without a run), with a 6-hour cooldown.
+
+Alive = a flatbot workflow run is in progress/queued OR the last run in
+state.json is fresh. The GitHub API check avoids false alarms while a job is
+running and has not committed its state yet.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import httpx
+
+ROOT = Path(__file__).resolve().parent
+STATE_PATH = ROOT / "state.json"
+ALERT_PATH = ROOT / "watchdog.json"
+
+REPO = "antifluy/berlin-wbs-bot"
+RUNS_URL = f"https://api.github.com/repos/{REPO}/actions/workflows/flatbot.yml/runs"
+SILENCE_SEC = 2 * 3600
+COOLDOWN_SEC = 6 * 3600
+
+
+def load_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def bot_alive(now: float, st: dict, http: httpx.Client) -> bool:
+    last_run = int(st.get("last_run") or 0)
+    if last_run and now - last_run <= SILENCE_SEC:
+        return True
+    try:
+        headers = {"Accept": "application/vnd.github+json"}
+        gh_token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+        if gh_token:
+            headers["Authorization"] = f"Bearer {gh_token}"
+        r = http.get(RUNS_URL, params={"per_page": 5},
+                     headers=headers, timeout=15)
+        if r.status_code == 200:
+            runs = r.json().get("workflow_runs") or []
+            for run in runs:
+                if run.get("status") in ("in_progress", "queued", "waiting",
+                                         "pending", "requested"):
+                    return True
+            if runs:
+                # A run started recently may be starting up.
+                import datetime as _dt
+                ts = runs[0].get("run_started_at") or runs[0].get("created_at")
+                if ts:
+                    started = _dt.datetime.strptime(
+                        ts, "%Y-%m-%dT%H:%M:%SZ").replace(
+                            tzinfo=_dt.timezone.utc).timestamp()
+                    if now - started <= SILENCE_SEC:
+                        return True
+            return False
+    except Exception as exc:
+        print("runs API failed:", str(exc)[:120], file=sys.stderr)
+    return False
+
+
+def main() -> int:
+    now = time.time()
+    st = load_json(STATE_PATH, {})
+    alert = load_json(ALERT_PATH, {})
+    if not isinstance(st, dict):
+        st = {}
+    last_alert = int((alert or {}).get("last_alert") or 0)
+    if now - last_alert < COOLDOWN_SEC:
+        print("watchdog: cooldown active")
+        return 0
+    with httpx.Client(follow_redirects=True) as http:
+        if bot_alive(now, st, http):
+            print("watchdog: bot alive")
+            return 0
+        token = (os.environ.get("BOT_TOKEN") or "").strip()
+        subs = [int(c) for c in (st.get("subs") or [])]
+        if not token or not subs:
+            print("watchdog: no token or no subscribers")
+            return 0
+        text = ("⚠️ <b>Бот молчит больше 2 часов.</b>\n"
+                "Проверь GitHub Actions → flatbot: запуск не идёт или падает.")
+        sent = 0
+        for chat_id in subs:
+            try:
+                r = http.post(
+                    f"https://api.telegram.org/bot{token}/sendMessage",
+                    json={"chat_id": chat_id, "text": text, "parse_mode": "HTML",
+                          "disable_web_page_preview": True},
+                    timeout=20)
+                if r.status_code == 200 and (r.json() or {}).get("ok"):
+                    sent += 1
+                else:
+                    print(f"watchdog: send to {chat_id} failed: {r.text[:120]}",
+                          file=sys.stderr)
+            except Exception as exc:
+                print(f"watchdog: send to {chat_id} error: {str(exc)[:120]}",
+                      file=sys.stderr)
+            time.sleep(0.4)
+        if sent:
+            ALERT_PATH.write_text(
+                json.dumps({"last_alert": int(now)}, ensure_ascii=False),
+                encoding="utf-8")
+            print(f"watchdog: alert sent to {sent} chat(s)")
+            return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

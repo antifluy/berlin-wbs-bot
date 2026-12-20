@@ -156,6 +156,27 @@
         "details.immoSubType"
       ],
       "delay": 0.5
+    },
+    "wgf": {
+      "enabled": true,
+      "kind": "html",
+      "developer": "WGF Berlin (Genossenschaft)",
+      "home": "https://wgf.berlin/",
+      "url": "https://wgf.berlin/services/wohnung-finden/",
+      "url_candidates": [],
+      "pages": 1,
+      "page_url": "",
+      "card": "div.wohnungsangebot-teaser-item",
+      "link": "a.details-button|a[href*='/wohnungsinserat/']",
+      "href_re": "/wohnungsinserat/",
+      "ignore_href_re": "/(wohnung-finden|services)/?$",
+      "id_re": "/wohnungsinserat/([\\w-]+)",
+      "title": ".wohnungsangebot-title|h4",
+      "price": "",
+      "size": "",
+      "rooms": "",
+      "district": "",
+      "delay": 1.2
     }
   }
 }

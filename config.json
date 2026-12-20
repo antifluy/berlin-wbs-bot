@@ -6,7 +6,7 @@
   "household_size": 1,
   "wbs_level": 100,
   "pages": { "inberlinwohnen": 2, "kleinanzeigen": 2, "wggesucht": 1 },
-  "sources": { "inberlinwohnen": true, "kleinanzeigen": true, "wggesucht": false, "immoscout": false },
+  "sources": { "inberlinwohnen": true, "kleinanzeigen": true, "wggesucht": false, "immoscout": false, "immowelt": true, "ohne_makler": true },
   "filters": {
     "min_rent_warm": 0,
     "max_rent_warm": 650,
@@ -16,6 +16,8 @@
     "max_size_m2": 50,
     "require_price": true,
     "districts": [],
+    "priority_districts": [],
+    "max_walk_min_to_metro": 0,
     "exclude_wg": true,
     "wbs_ok_only": true,
     "min_jobcenter_chance": "medium",
