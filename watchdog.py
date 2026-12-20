@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -23,7 +24,37 @@ ALERT_PATH = ROOT / "watchdog.json"
 REPO = "antifluy/berlin-wbs-bot"
 RUNS_URL = f"https://api.github.com/repos/{REPO}/actions/workflows/flatbot.yml/runs"
 SILENCE_SEC = 2 * 3600
+STATE_STALE_SEC = 30 * 60
 COOLDOWN_SEC = 6 * 3600
+
+
+def state_commit_age(now: float) -> float | None:
+    """Age in seconds of the last commit that touched state.json."""
+    try:
+        out = subprocess.run(
+            ["git", "log", "-1", "--format=%ct", "--", "state.json"],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=15)
+        ts = int((out.stdout or "").strip() or 0)
+        if ts <= 0:
+            return None
+        return max(0.0, now - ts)
+    except Exception:
+        return None
+
+
+def all_paused(st: dict) -> bool:
+    subs = [str(c) for c in (st.get("subs") or [])]
+    if not subs:
+        return True
+    users = st.get("users") or {}
+    for cid in subs:
+        u = users.get(cid) if isinstance(users, dict) else None
+        if isinstance(u, dict) and "paused" in u:
+            if not u.get("paused"):
+                return False
+        elif not st.get("paused"):
+            return False
+    return True
 
 
 def load_json(path: Path, default):
@@ -77,6 +108,9 @@ def main() -> int:
         print("watchdog: cooldown active")
         return 0
     with httpx.Client(follow_redirects=True) as http:
+        if all_paused(st):
+            print("watchdog: all subscribers paused")
+            return 0
         if bot_alive(now, st, http):
             print("watchdog: bot alive")
             return 0
@@ -85,8 +119,15 @@ def main() -> int:
         if not token or not subs:
             print("watchdog: no token or no subscribers")
             return 0
-        text = ("⚠️ <b>Бот молчит больше 2 часов.</b>\n"
-                "Проверь GitHub Actions → flatbot: запуск не идёт или падает.")
+        age = state_commit_age(now)
+        if age is not None and age > STATE_STALE_SEC:
+            mins = int(age // 60)
+            text = (f"⚠️ <b>state.json не обновлялся {mins} мин.</b>\n"
+                    "Бот работает, но состояние не сохраняется — проверь GitHub Actions → flatbot "
+                    "(шаг state snapshot и push).")
+        else:
+            text = ("⚠️ <b>Бот молчит больше 2 часов.</b>\n"
+                    "Проверь GitHub Actions → flatbot: запуск не идёт или падает.")
         sent = 0
         for chat_id in subs:
             try:

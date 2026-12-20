@@ -38,6 +38,7 @@ import portals
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "config.json"
 STATE_PATH = ROOT / "state.json"
+STATE_BACKUP_PATH = ROOT / "state.backup.json"
 
 try:
     BERLIN_TZ = ZoneInfo("Europe/Berlin")
@@ -47,6 +48,7 @@ except Exception:
 log = logging.getLogger("flatbot")
 
 MAX_PUSH_PER_RUN = 25
+MAX_PRIORITY_PUSH_PER_RUN = 10
 RUN_BUDGET_SEC = 420
 STATE_KEEP_DAYS = 45
 MAX_SEEN = 20000
@@ -60,8 +62,9 @@ GEO_KEEP_DAYS = 180
 
 DEFAULTS = {
     "bot_token": "",
-    "poll_interval_sec": 180,
+    "poll_interval_sec": 120,
     "silent_first_run": True,
+    "apply_remind_hours": 12,
     "radius_km": 10,
     "household_size": 1,
     "wbs_level": 100,
@@ -80,6 +83,7 @@ DEFAULTS = {
         "require_price": True,
         "districts": [],
         "priority_districts": [],
+        "near_limit_pct": 10,
         "max_walk_min_to_metro": 0,
         "exclude_wg": True,
         "wbs_ok_only": True,
@@ -105,6 +109,7 @@ SETTABLE = {
     "household_size": int,
     "wbs_level": int,
     "daily_summary_hour": int,
+    "apply_remind_hours": int,
     "pages.inberlinwohnen": int,
     "pages.kleinanzeigen": int,
     "pages.wggesucht": int,
@@ -121,6 +126,7 @@ SETTABLE = {
     "filters.districts": list,
     "filters.priority_districts": list,
     "filters.max_walk_min_to_metro": int,
+    "filters.near_limit_pct": int,
     "filters.exclude_keywords": list,
     "filters.require_keywords": list,
 }
@@ -133,8 +139,9 @@ HELP = (
     "/set filters.exclude_keywords WG-Zimmer,Tauschwohnung\n"
     "/sources — какие источники включены\n"
     "/portals — площадки застройщиков и их статус\n"
-    "/portal degewo off — включить/выключить площадку\n"
-    "/portal degewo reset — забыть запомненный URL площадки\n"
+    "/portal degewo off — включить/выключить площадку (только владелец)\n"
+    "/portal degewo reset — забыть запомненный URL площадки (только владелец)\n"
+    "Напоминание: нажми «✅ Откликнулся» под квартирой — напоминать не буду.\n"
     "/now — прогнать проверку сразу\n"
     "/list — список найденных квартир (кнопки «Скрыть» и «Ещё»)\n"
     "/list 25 — показать больше квартир из списка\n"
@@ -147,6 +154,9 @@ HELP = (
     "⚙️ Фильтры внизу экрана — меню: цена, площадь, комнаты, районы, метро, WBS\n"
     "/set filters.priority_districts Mitte,Friedrichshain — приоритетные районы\n"
     "/set filters.max_walk_min_to_metro 10 — отсев дальше N минут пешком до метро\n"
+    "/set filters.priority_districts Mitte,Pankow — приоритетные районы (⭐ и быстрый пинг)\n"
+    "/set filters.near_limit_pct 10 — «почти подходит»: до +10% к цене (0 = выкл)\n"
+    "/set apply_remind_hours 12 — напоминание об отклике через N часов (0 = выкл)\n"
     "/pause, /resume\n"
     "/stats\n"
     "/stop — отписаться"
@@ -221,8 +231,14 @@ def load_state() -> dict:
         try:
             st = json.loads(STATE_PATH.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
-            log.warning("state.json unreadable, starting clean")
+            log.warning("state.json unreadable, trying backup")
             st = {}
+            try:
+                if STATE_BACKUP_PATH.exists():
+                    st = json.loads(STATE_BACKUP_PATH.read_text(encoding="utf-8"))
+                    log.warning("state restored from backup")
+            except (json.JSONDecodeError, OSError):
+                st = {}
     st.setdefault("seen", {})
     st.setdefault("subs", [])
     st.setdefault("offset", 0)
@@ -237,6 +253,10 @@ def load_state() -> dict:
     st.setdefault("hidden", {})
     st.setdefault("users", {})
     st.setdefault("hidden_by_user", {})
+    st.setdefault("applied_by_user", {})
+    st.setdefault("reminded_by_user", {})
+    st.setdefault("owner_id", None)
+    st.setdefault("last_catalog_count", 0)
     st.setdefault("source_stats", {})
     st.setdefault("day_stats", {})
     st.setdefault("daily_summary_day", "")
@@ -257,10 +277,19 @@ def load_state() -> dict:
         st["users"] = {}
     if not isinstance(st["hidden_by_user"], dict):
         st["hidden_by_user"] = {}
+    if not isinstance(st["applied_by_user"], dict):
+        st["applied_by_user"] = {}
+    if not isinstance(st["reminded_by_user"], dict):
+        st["reminded_by_user"] = {}
     if not isinstance(st["source_stats"], dict):
         st["source_stats"] = {}
     if not isinstance(st["day_stats"], dict):
         st["day_stats"] = {}
+    if not st.get("owner_id") and isinstance(st.get("subs"), list) and st["subs"]:
+        try:
+            st["owner_id"] = int(st["subs"][0])
+        except (TypeError, ValueError):
+            pass
     prune_portal_state(st)
     return st
 
@@ -308,6 +337,15 @@ def save_state(st: dict):
         gcut = int(time.time()) - GEO_KEEP_DAYS * 86400
         st["geo_cache"] = {k: v for k, v in gc.items()
                            if int((v or {}).get("ts") or 0) >= gcut}
+    try:
+        if STATE_PATH.exists():
+            old_text = STATE_PATH.read_text(encoding="utf-8")
+            json.loads(old_text)
+            btmp = STATE_BACKUP_PATH.with_suffix(".json.tmp")
+            btmp.write_text(old_text, encoding="utf-8")
+            btmp.replace(STATE_BACKUP_PATH)
+    except (json.JSONDecodeError, OSError):
+        pass
     tmp = STATE_PATH.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(st, ensure_ascii=False, separators=(",", ":")),
                    encoding="utf-8")
@@ -1018,6 +1056,36 @@ def matches(ad: Ad, f: dict, cfg: dict | None = None, pre: bool = False) -> bool
     return True
 
 
+def near_miss(ad: Ad, f: dict, cfg: dict, pct: int) -> str:
+    """Return a short reason when the ad almost matches this user's filters
+    (price within pct% above the limit, or metro up to +5 min), else ''."""
+    if pct <= 0:
+        return ""
+    if matches(ad, f, cfg):
+        return ""
+    f2 = dict(f)
+    max_rent = f.get("max_rent_warm") or 0
+    price_over = False
+    if max_rent and ad.price is not None and ad.price > max_rent:
+        cap = max_rent * (1 + pct / 100.0)
+        if ad.price > cap:
+            return ""
+        f2["max_rent_warm"] = int(math.ceil(cap))
+        price_over = True
+    walk = int(f.get("max_walk_min_to_metro") or 0)
+    if walk:
+        f2["max_walk_min_to_metro"] = walk + 5
+    f2["min_jobcenter_chance"] = "any"
+    if not matches(ad, f2, cfg):
+        return ""
+    reasons = []
+    if price_over and ad.price is not None and ad.price > max_rent:
+        reasons.append(f"цена на {int(round(ad.price - max_rent))} € выше твоего лимита")
+    if walk and ad.metro_min is not None and ad.metro_min > walk:
+        reasons.append(f"до метро ~{ad.metro_min} мин, а лимит {walk} мин")
+    return "; ".join(reasons) or "чуть отличается от твоих фильтров"
+
+
 # ---------------------------------------------------------------- telegram
 
 async def tg_call(http, token: str, method: str, _timeout: float = 45, **params):
@@ -1132,13 +1200,22 @@ async def broadcast(http, cfg, st, text: str, reply_markup: dict | None = None):
         await asyncio.sleep(0.4)
 
 
-def _page_keyboard(keys: list[str], next_offset: int | None = None) -> dict | None:
+def _page_keyboard(keys: list[str], next_offset: int | None = None,
+                   chat_id=None, st: dict | None = None) -> dict | None:
     rows: list[list[dict]] = []
+    applied = (user_applied(st, chat_id)
+               if (st is not None and chat_id is not None) else {})
     for i, key in enumerate(keys):
         if not key or len("hide|" + str(key)) > 64:
             continue
-        rows.append([{"text": f"🙈 Скрыть {i + 1}" if len(keys) > 1 else "🙈 Скрыть",
-                      "callback_data": "hide|" + str(key)}])
+        suffix = f" {i + 1}" if len(keys) > 1 else ""
+        done = str(key) in applied
+        rows.append([
+            {"text": f"🙈 Скрыть{suffix}", "callback_data": "hide|" + str(key)},
+            {"text": (f"✅ Отправлено{suffix}" if done
+                      else f"✅ Откликнулся{suffix}"),
+             "callback_data": "app|" + str(key)},
+        ])
     if next_offset is not None:
         rows.append([{"text": "Ещё ➡️", "callback_data": f"more|{next_offset}"}])
     return {"inline_keyboard": rows} if rows else None
@@ -1228,7 +1305,8 @@ async def _send_catalog_page(http, cfg, st, chat_id: int, offset: int,
         nxt = None
         if allow_more and idx == len(chunks) - 1 and offset + limit < total:
             nxt = offset + limit
-        await send(http, cfg, chat_id, text, reply_markup=_page_keyboard(keys, nxt))
+        await send(http, cfg, chat_id, text,
+                   reply_markup=_page_keyboard(keys, nxt, chat_id=chat_id, st=st))
         await asyncio.sleep(0.4)
     return len(chunks)
 
@@ -1247,27 +1325,65 @@ async def send_digest(http, cfg, st) -> int:
                 f"{len(all_rows)}. Показываю последние {len(rows)}.")
         chunks = _catalog_chunks(ucfg, rows, head)
         for text, keys in chunks:
-            await send(http, cfg, chat_id, text, reply_markup=_page_keyboard(keys))
+            await send(http, cfg, chat_id, text,
+                       reply_markup=_page_keyboard(keys, chat_id=chat_id, st=st))
             await asyncio.sleep(0.4)
             n += 1
     return n
 
 
+async def maybe_send_reminders(http, cfg, st) -> int:
+    """One reminder per user and flat when it is still available and the user
+    has not marked it as applied."""
+    now = int(time.time())
+    cat = st.get("listings") or {}
+    n = 0
+    for cid in list(st.get("subs") or []):
+        if user_paused(st, cid):
+            continue
+        ucfg = user_cfg(st, cfg, cid)
+        try:
+            hours = float(ucfg.get("apply_remind_hours", 12))
+        except (TypeError, ValueError):
+            hours = 12.0
+        if hours <= 0:
+            continue
+        applied = user_applied(st, cid)
+        reminded = user_reminded(st, cid)
+        for old in list(reminded):
+            if old not in cat or now - int(reminded.get(old) or 0) > 30 * 86400:
+                reminded.pop(old, None)
+        rows = _user_catalog(st, ucfg, cid, 200)
+        sent_here = 0
+        for r in rows:
+            if sent_here >= 5:
+                break
+            key = str(r.get("key") or "")
+            if not key or key in applied or key in reminded:
+                continue
+            added = int(r.get("added") or r.get("ts") or 0)
+            if not added or now - added < hours * 3600:
+                continue
+            ads = _to_ads([r])
+            if not ads:
+                continue
+            reminded[key] = now
+            sent_here += 1
+            n += 1
+            text = ("⏰ <b>Напоминание:</b> квартира ещё в списке, а ты не отметил заявку.\n\n"
+                    + render(ads[0], cfg=ucfg))
+            await send(http, cfg, cid, text,
+                       reply_markup=_page_keyboard([key], chat_id=cid, st=st))
+            await asyncio.sleep(0.4)
+    if n:
+        log.info("apply reminders sent: %d", n)
+    return n
+
+
 async def maybe_send_daily(http, cfg, st) -> int:
     """Once a day after daily_summary_hour (Berlin time) send a short summary."""
-    try:
-        hour = int(cfg.get("daily_summary_hour", 18))
-    except (TypeError, ValueError):
-        hour = 18
-    if hour < 0:
-        return 0
     now = datetime.now(BERLIN_TZ)
-    if now.hour < hour:
-        return 0
     day = now.strftime("%Y-%m-%d")
-    if st.get("daily_summary_day") == day:
-        return 0
-    st["daily_summary_day"] = day
     subs = list(st.get("subs") or [])
     if not subs:
         return 0
@@ -1276,6 +1392,16 @@ async def maybe_send_daily(http, cfg, st) -> int:
     n = 0
     for chat_id in subs:
         ucfg = user_cfg(st, cfg, chat_id)
+        try:
+            hour = int(ucfg.get("daily_summary_hour", 18))
+        except (TypeError, ValueError):
+            hour = 18
+        if hour < 0 or now.hour < hour:
+            continue
+        unode = st.setdefault("users", {}).setdefault(str(chat_id), {})
+        if unode.get("summary_day") == day:
+            continue
+        unode["summary_day"] = day
         active = _user_catalog(st, ucfg, chat_id)
         lines = [
             f"📊 <b>Итог дня</b> ({now.strftime('%d.%m')})",
@@ -1307,7 +1433,8 @@ async def maybe_send_daily(http, cfg, st) -> int:
         await send(http, cfg, chat_id, "\n".join(lines))
         await asyncio.sleep(0.4)
         n += 1
-    log.info("daily summary for %s sent to %d chat(s)", day, n)
+    if n:
+        log.info("daily summary for %s sent to %d chat(s)", day, n)
     return n
 
 
@@ -1504,7 +1631,8 @@ def _fp_key(ad: Ad) -> str:
 PER_USER_KEYS = {
     k for k in SETTABLE
     if k.startswith("filters.") or k in ("household_size", "wbs_level",
-                                         "daily_summary_hour")
+                                         "daily_summary_hour",
+                                         "apply_remind_hours")
 }
 
 
@@ -1515,7 +1643,8 @@ def user_cfg(st: dict, cfg: dict, chat_id) -> dict:
     if not isinstance(u, dict):
         u = {}
     out = dict(cfg)
-    for k in ("household_size", "wbs_level", "daily_summary_hour"):
+    for k in ("household_size", "wbs_level", "daily_summary_hour",
+              "apply_remind_hours"):
         if k in u:
             out[k] = u[k]
     f = dict(cfg.get("filters") or {})
@@ -1558,7 +1687,19 @@ def _anyone_active(st: dict) -> bool:
 
 
 def user_hidden(st: dict, chat_id) -> dict:
-    hb = st.setdefault("hidden_by_user", {})
+    return _user_key_map(st, "hidden_by_user", chat_id)
+
+
+def user_applied(st: dict, chat_id) -> dict:
+    return _user_key_map(st, "applied_by_user", chat_id)
+
+
+def user_reminded(st: dict, chat_id) -> dict:
+    return _user_key_map(st, "reminded_by_user", chat_id)
+
+
+def _user_key_map(st: dict, field: str, chat_id) -> dict:
+    hb = st.setdefault(field, {})
     node = hb.setdefault(str(chat_id), {})
     if not isinstance(node, dict):
         node = {}
@@ -1566,9 +1707,30 @@ def user_hidden(st: dict, chat_id) -> dict:
     return node
 
 
+def is_owner(st: dict, chat_id, cfg: dict | None = None) -> bool:
+    if chat_id is None:
+        return False
+    ids: set[str] = set()
+    for env_key in ("OWNER_ID", "OWNER_IDS"):
+        for part in str(os.environ.get(env_key) or "").replace(";", ",").split(","):
+            if part.strip():
+                ids.add(part.strip())
+    for key in ("owner_id", "owner_ids"):
+        val = (cfg or {}).get(key)
+        if isinstance(val, (list, tuple)):
+            ids.update(str(x).strip() for x in val if str(x).strip())
+        elif val is not None and str(val).strip():
+            ids.add(str(val).strip())
+    if st.get("owner_id") not in (None, ""):
+        ids.add(str(st.get("owner_id")))
+    return str(chat_id) in ids
+
+
 def _users_sig(st: dict) -> str:
     raw = json.dumps({"u": st.get("users") or {},
-                      "h": st.get("hidden_by_user") or {}},
+                      "h": st.get("hidden_by_user") or {},
+                      "a": st.get("applied_by_user") or {},
+                      "r": st.get("reminded_by_user") or {}},
                      sort_keys=True, ensure_ascii=False)
     return hashlib.sha1(raw.encode()).hexdigest()
 
@@ -1587,6 +1749,53 @@ def _recipients(st: dict, cfg: dict, ad: Ad, pre: bool = False) -> list:
         if matches(ad, ucfg.get("filters") or {}, ucfg, pre=pre):
             out.append(cid)
     return out
+
+
+def _near_recipients(st: dict, cfg: dict, ad: Ad,
+                     pre: bool = False) -> list[tuple[int, str]]:
+    """Subscribers whose personal filters the ad almost matches."""
+    subs = list(st.get("subs") or [])
+    out: list[tuple[int, str]] = []
+    for cid in subs:
+        if user_paused(st, cid):
+            continue
+        ucfg = user_cfg(st, cfg, cid)
+        f = ucfg.get("filters") or {}
+        try:
+            pct = int(f.get("near_limit_pct") or 0)
+        except (TypeError, ValueError):
+            pct = 0
+        if pct <= 0:
+            continue
+        if pre:
+            if matches(ad, f, ucfg, pre=True):
+                continue
+        if near_miss(ad, f, ucfg, pct):
+            out.append((cid, "" if pre else near_miss(ad, f, ucfg, pct)))
+    return out
+
+
+def _any_priority(st: dict, cfg: dict, ad: Ad) -> bool:
+    for cid in list(st.get("subs") or []):
+        ucfg = user_cfg(st, cfg, cid)
+        if _priority_of(ad, ucfg):
+            return True
+    return False
+
+
+def _has_priority_users(st: dict, cfg: dict) -> bool:
+    for cid in list(st.get("subs") or []):
+        if user_paused(st, cid):
+            continue
+        ucfg = user_cfg(st, cfg, cid)
+        prio = (ucfg.get("filters") or {}).get("priority_districts") or []
+        if any(str(d).strip() for d in prio):
+            return True
+    return False
+
+
+def _sort_priority(st: dict, cfg: dict, ads: list) -> list:
+    return sorted(ads, key=lambda a: 0 if _any_priority(st, cfg, a) else 1)
 
 
 def _today_berlin() -> str:
@@ -1725,22 +1934,33 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
                     "metro_min": ad.metro_min, "metro_station": ad.metro_station,
                     "ts": now,
                 })
-                if not silent and pushed < MAX_PUSH_PER_RUN:
+                if not silent:
                     recs = [c for c in _recipients(st, cfg, ad) if c is not None]
                     if recs:
                         _bump_day(st, "price_down")
+                    prio_sent = 0
                     for cid in recs:
-                        if pushed >= MAX_PUSH_PER_RUN:
-                            break
                         ucfg = user_cfg(st, cfg, cid)
-                        pushed += 1
-                        text = (f"💶 <b>Цена снижена: {old} € → {ad.price} €</b>\n\n"
+                        prio = _priority_of(ad, ucfg)
+                        if prio:
+                            if prio_sent >= MAX_PRIORITY_PUSH_PER_RUN:
+                                continue
+                            prio_sent += 1
+                        elif pushed >= MAX_PUSH_PER_RUN:
+                            continue
+                        else:
+                            pushed += 1
+                        text = ((f"⭐ <b>Приоритетная квартира! Цена снижена: "
+                                 f"{old} € → {ad.price} €</b>\n\n" if prio else
+                                 f"💶 <b>Цена снижена: {old} € → {ad.price} €</b>\n\n")
                                 + render(ad, cfg=ucfg))
                         await send(http, cfg, cid, text,
-                                   reply_markup=_page_keyboard([ad.key]))
+                                   reply_markup=_page_keyboard([ad.key],
+                                                               chat_id=cid, st=st))
                         await asyncio.sleep(0.3)
             continue
-        if not _recipients(st, cfg, ad, pre=True):
+        if not (_recipients(st, cfg, ad, pre=True)
+                or _near_recipients(st, cfg, ad, pre=True)):
             continue
         dup_keys = ["u:" + _canon_url(ad.url)]
         fp = _fp_key(ad)
@@ -1751,7 +1971,8 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
         await _enrich_wbs(http, cfg, st, ad, dl, budget)
         await _enrich_geo(http, cfg, st, ad, dl, geo_budget)
         recs = _recipients(st, cfg, ad)
-        if not recs:
+        nrecs = _near_recipients(st, cfg, ad)
+        if not recs and not nrecs:
             continue
         now = int(time.time())
         st["seen"][ad.key] = now
@@ -1765,7 +1986,7 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
             "cold": ad.cold, "extras": ad.extras, "wbs": ad.wbs,
             "wbs_label": ad.wbs_label, "wbs_special": bool(ad.wbs_special),
             "metro_min": ad.metro_min, "metro_station": ad.metro_station,
-            "ts": now,
+            "ts": now, "added": now,
         }
         if len(cat) > MAX_LISTINGS:
             newest = sorted(cat.items(), key=lambda kv: kv[1].get("ts", 0),
@@ -1773,19 +1994,45 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
             st["listings"] = dict(newest)
             cat = st["listings"]
         _bump_day(st, "new")
+        if nrecs:
+            _bump_day(st, "near")
         if silent:
             continue
+        prio_sent = 0
+        cap_hit = False
         for cid in recs:
             if cid is None:
                 continue
+            ucfg = user_cfg(st, cfg, cid)
+            prio = _priority_of(ad, ucfg)
+            if prio:
+                if prio_sent >= MAX_PRIORITY_PUSH_PER_RUN:
+                    continue
+                prio_sent += 1
+            else:
+                if pushed >= MAX_PUSH_PER_RUN:
+                    cap_hit = True
+                    continue
+                pushed += 1
+            text = (("⭐ <b>Приоритетная квартира!</b>\n\n" if prio else "")
+                    + render(ad, cfg=ucfg))
+            await send(http, cfg, cid, text,
+                       reply_markup=_page_keyboard([ad.key], chat_id=cid, st=st))
+            await asyncio.sleep(0.3)
+        for cid, reason in nrecs:
             if pushed >= MAX_PUSH_PER_RUN:
-                log.warning("push cap reached, remainder next run")
-                return pushed, True
+                cap_hit = True
+                continue
             ucfg = user_cfg(st, cfg, cid)
             pushed += 1
-            await send(http, cfg, cid, render(ad, cfg=ucfg),
-                       reply_markup=_page_keyboard([ad.key]))
+            text = ("🔎 <b>Почти подходит</b>\n" + html.escape(reason) + "\n\n"
+                    + render(ad, cfg=ucfg))
+            await send(http, cfg, cid, text,
+                       reply_markup=_page_keyboard([ad.key], chat_id=cid, st=st))
             await asyncio.sleep(0.3)
+        if cap_hit:
+            log.warning("push cap reached, remainder next run")
+            return pushed, True
     return pushed, False
 
 
@@ -1822,8 +2069,8 @@ async def run_cycle(http, cfg, st, dl) -> int:
         scanned += len(ads)
         log.info("%s: %d ads", name, len(ads))
         silent = first or (full_ibw and cfg.get("silent_first_run", True))
-        pushed, capped = await _ingest(http, cfg, st, ads, silent, pushed, dl,
-                                       geo_budget)
+        pushed, capped = await _ingest(http, cfg, st, _sort_priority(st, cfg, ads),
+                                       silent, pushed, dl, geo_budget)
         if (name == "inberlinwohnen" and st.get("ibw_full_scan")
                 and not st.get("ibw_digest_sent")):
             n = await send_digest(http, cfg, st)
@@ -1867,8 +2114,8 @@ async def run_cycle(http, cfg, st, dl) -> int:
                        "ts": int(time.time()), "url": used}
         scanned += len(ads)
         log.info("portal %s: %d ads from %s", name, len(ads), used)
-        pushed, capped = await _ingest(http, cfg, st, ads, first, pushed, dl,
-                                       geo_budget)
+        pushed, capped = await _ingest(http, cfg, st, _sort_priority(st, cfg, ads),
+                                       first, pushed, dl, geo_budget)
         if capped:
             return pushed
         pushed = await _mark_removed(http, cfg, st, name, ads, pushed, dl)
@@ -1885,6 +2132,19 @@ async def run_cycle(http, cfg, st, dl) -> int:
                 + html.escape(detail[:350]), key="portals")
             if n:
                 log.warning("portal alert sent: %s", detail[:200])
+
+    active_now = sum(1 for r in (st.get("listings") or {}).values()
+                     if isinstance(r, dict) and not r.get("removed"))
+    prev_count = int(st.get("last_catalog_count") or 0)
+    if prev_count >= 10 and active_now < prev_count * 0.5:
+        n = await send_alert(
+            http, cfg, st,
+            ("⚠️ <b>Каталог квартир резко уменьшился</b>\n"
+             f"Было {prev_count}, стало {active_now}. "
+             "Проверь площадки и state.json."), key="catalog_drop")
+        if n:
+            log.warning("catalog drop alert: %s -> %s", prev_count, active_now)
+    st["last_catalog_count"] = active_now
 
     log.info("done: scanned %d, pushed %d, %.0fs", scanned, pushed,
              RUN_BUDGET_SEC - dl.left())
@@ -1912,6 +2172,11 @@ async def cmd_set(http, cfg, chat_id: int, rest: str, st: dict | None = None):
         save_user_value(st, chat_id, cfg, key, value)
         await send(http, cfg, chat_id,
                    f"{key} = {json.dumps(value, ensure_ascii=False)} (только для тебя)")
+        return
+    if not is_owner(st, chat_id, cfg):
+        await send(http, cfg, chat_id,
+                   "Это общая настройка бота — её меняет только владелец.\n"
+                   "Личные фильтры меняй кнопкой «⚙️ Фильтры» или /set filters.*")
         return
     set_path(cfg, key, value)
     save_config(cfg)
@@ -2148,6 +2413,8 @@ UI_KEYS = {
     "hh": "household_size",
     "wbs": "wbs_level",
     "chance": "filters.min_jobcenter_chance",
+    "near": "filters.near_limit_pct",
+    "remind": "apply_remind_hours",
 }
 
 CHANCE_UI = [("high", "высокий"), ("medium", "средний"),
@@ -2237,6 +2504,11 @@ def _filter_lines(cfg: dict) -> list[str]:
         size_txt = f"от {_num_out(smin)} м²"
     else:
         size_txt = "любая"
+    near = int(f.get("near_limit_pct") or 0)
+    try:
+        remind = int(cfg.get("apply_remind_hours", 12))
+    except (TypeError, ValueError):
+        remind = 12
     lines = [
         f"💶 Цена: до {price} € тёплыми" if price else "💶 Цена: без ограничения",
         f"📐 Площадь: {size_txt}",
@@ -2246,6 +2518,10 @@ def _filter_lines(cfg: dict) -> list[str]:
          else "🚇 До метро: без ограничения"),
         f"🏛 Шанс Jobcenter: {chance_txt}",
         f"👤 Профиль: {h} чел., WBS {lvl}",
+        (f"🔎 Почти подходит: до +{near}% к цене" if near
+         else "🔎 Почти подходит: выключено"),
+        (f"⏰ Напоминание об отклике: через {remind} ч" if remind > 0
+         else "⏰ Напоминание об отклике: выключено"),
     ]
     return lines
 
@@ -2276,6 +2552,37 @@ def _home_kb(st: dict, chat_id=None) -> dict:
     ])
 
 
+def _near_menu(cfg: dict):
+    cur = int((cfg.get("filters") or {}).get("near_limit_pct") or 0)
+    rows = []
+    for v, label in ((0, "Выключено"), (5, "до +5% к цене"),
+                     (10, "до +10% к цене"), (15, "до +15% к цене")):
+        rows.append([_btn(("✅ " if cur == v else "") + label, f"f|s|near|{v}")])
+    rows.append([_btn("🔙 Назад", "f|filters"), _btn("🏠 Мой поиск", "f|home")])
+    text = ("🔎 <b>«Почти подходит»</b>\n"
+            "Бот пришлёт отдельное уведомление, если квартира не проходит только по цене "
+            "(в пределах выбранного %) или на ~5 минут дальше от метро.\n"
+            "Если потом цена снизится до твоего лимита, придёт обычное уведомление.\n"
+            f"Сейчас: {'до +' + str(cur) + '%' if cur else 'выключено'}.")
+    return text, _kb(rows)
+
+
+def _remind_menu(cfg: dict):
+    try:
+        cur = int(cfg.get("apply_remind_hours", 12))
+    except (TypeError, ValueError):
+        cur = 12
+    rows = []
+    for v, label in ((0, "Выключить"), (6, "Через 6 часов"),
+                     (12, "Через 12 часов"), (24, "Через 24 часа")):
+        rows.append([_btn(("✅ " if cur == v else "") + label, f"f|s|remind|{v}")])
+    rows.append([_btn("🔙 Назад", "f|filters"), _btn("🏠 Мой поиск", "f|home")])
+    text = ("⏰ <b>Напоминание об отклике</b>\n"
+            "Если квартира висит N часов, а ты не нажал «✅ Откликнулся», бот напомнит один раз.\n"
+            f"Сейчас: {'через ' + str(cur) + ' ч' if cur > 0 else 'выключено'}.")
+    return text, _kb(rows)
+
+
 def _filters_menu(cfg: dict):
     text = ("⚙️ <b>Критерии поиска</b>\n\n" + "\n".join(_filter_lines(cfg))
             + "\n\nВыбери раздел — значение сохраняется сразу.")
@@ -2283,6 +2590,7 @@ def _filters_menu(cfg: dict):
         [_btn("💶 Цена", "f|price"), _btn("📐 Площадь", "f|size")],
         [_btn("🚪 Комнаты", "f|rooms"), _btn("🗺 Районы", "f|dist")],
         [_btn("🚇 До метро", "f|metro"), _btn("🏛 Jobcenter", "f|chance")],
+        [_btn("🔎 Почти подходит", "f|near"), _btn("⏰ Напоминания", "f|remind")],
         [_btn("👤 Профиль (чел., WBS)", "f|profile")],
         [_btn("🏠 Мой поиск", "f|home")],
     ])
@@ -2428,6 +2736,8 @@ MENU_BUILDERS = {
     "dist": _dist_menu,
     "metro": _metro_menu,
     "chance": _chance_menu,
+    "near": _near_menu,
+    "remind": _remind_menu,
     "profile": _profile_menu,
     "profilehh": _profile_hh_menu,
     "profilewbs": _profile_wbs_menu,
@@ -2439,6 +2749,8 @@ MENU_AFTER_SET = {
     "smax": _smax_menu,
     "metro": _metro_menu,
     "chance": _chance_menu,
+    "near": _near_menu,
+    "remind": _remind_menu,
     "hh": _profile_hh_menu,
     "wbs": _profile_wbs_menu,
 }
@@ -2575,6 +2887,29 @@ async def _handle_callback(http, cfg, st, cb: dict):
                 pass
         if row:
             await send(http, cfg, cid, "🙈 Скрыто для тебя. Другим подписчикам квартира ещё придёт.")
+    elif data.startswith("app|"):
+        key = data[4:]
+        row = (st.get("listings") or {}).get(key)
+        applied = user_applied(st, cid)
+        was = key in applied
+        if row or was:
+            if was:
+                applied.pop(key, None)
+            else:
+                applied[key] = int(time.time())
+        msg = cb.get("message") or {}
+        if msg.get("message_id"):
+            try:
+                await tg_call(http, cfg["bot_token"], "editMessageReplyMarkup",
+                              chat_id=cid, message_id=msg["message_id"],
+                              reply_markup={"inline_keyboard": []})
+            except Exception:
+                pass
+        if was:
+            await send(http, cfg, cid, "↩️ Отметка «отправлено» снята.")
+        elif row:
+            await send(http, cfg, cid,
+                       "✅ Отмечено: ты отправил заявку. Напоминание по этой квартире не придёт.")
     elif data.startswith("more|"):
         try:
             off = max(0, int(data.split("|", 1)[1]))
@@ -2623,6 +2958,8 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
     if cmd == "/start":
         if chat_id not in st["subs"]:
             st["subs"].append(chat_id)
+        if not st.get("owner_id"):
+            st["owner_id"] = int(chat_id)
         st.setdefault("users", {}).setdefault(str(chat_id), {})
         await send(http, cfg, chat_id,
                    "Подписал. Бот работает постоянно и отвечает за несколько секунд.\n"
@@ -2687,6 +3024,11 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
                 f"{k}={'on' if v else 'off'}" for k, v in pending.items()))
         await send(http, cfg, chat_id, "<pre>" + html.escape("\n".join(rows)) + "</pre>")
     elif cmd == "/portal":
+        if not is_owner(st, chat_id, cfg):
+            await send(http, cfg, chat_id,
+                       "Площадки застройщиков — общая настройка, её меняет только владелец.\n"
+                       "Статус покажет /portals.")
+            return False
         parts = rest.split()
         verb = parts[1].lower() if len(parts) == 2 else ""
         if len(parts) != 2 or verb not in ("on", "off", "вкл", "выкл", "reset"):
@@ -2774,6 +3116,10 @@ async def one_pass():
             log.info("portal toggles applied: %s", ", ".join(changed))
         if force or _anyone_active(st):
             await run_cycle(http, cfg, st, dl)
+            try:
+                await maybe_send_reminders(http, cfg, st)
+            except Exception:
+                log.exception("reminders failed")
         else:
             log.info("paused, skipping cycle")
     st["last_run"] = int(t_start)
@@ -2823,11 +3169,17 @@ async def loop_mode():
                 except Exception:
                     log.exception("cycle failed")
                 cycle_task = None
-                next_cycle = time.time() + poll_interval
+                delay = (min(poll_interval, 60) if _has_priority_users(st, cfg)
+                         else poll_interval)
+                next_cycle = time.time() + delay
                 try:
                     await maybe_send_daily(http, cfg, st)
                 except Exception:
                     log.exception("daily summary failed")
+                try:
+                    await maybe_send_reminders(http, cfg, st)
+                except Exception:
+                    log.exception("reminders failed")
                 dirty = True
             now = time.time()
             if cycle_task is None and (rerun or (_anyone_active(st)
