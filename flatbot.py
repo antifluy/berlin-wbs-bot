@@ -25,8 +25,10 @@ import sys
 import time
 import unicodedata
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urljoin, quote_plus, unquote, urlparse
+from zoneinfo import ZoneInfo
 
 import httpx
 from bs4 import BeautifulSoup
@@ -36,6 +38,11 @@ import portals
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "config.json"
 STATE_PATH = ROOT / "state.json"
+
+try:
+    BERLIN_TZ = ZoneInfo("Europe/Berlin")
+except Exception:
+    BERLIN_TZ = timezone.utc
 
 log = logging.getLogger("flatbot")
 
@@ -58,6 +65,7 @@ DEFAULTS = {
     "radius_km": 10,
     "household_size": 1,
     "wbs_level": 100,
+    "daily_summary_hour": 18,
     "pages": {"inberlinwohnen": 2, "kleinanzeigen": 2, "wggesucht": 1},
     "sources": {"inberlinwohnen": True, "kleinanzeigen": True,
                 "wggesucht": False, "immoscout": False,
@@ -96,6 +104,7 @@ SETTABLE = {
     "radius_km": float,
     "household_size": int,
     "wbs_level": int,
+    "daily_summary_hour": int,
     "pages.inberlinwohnen": int,
     "pages.kleinanzeigen": int,
     "pages.wggesucht": int,
@@ -131,6 +140,9 @@ HELP = (
     "/list 25 — показать больше квартир из списка\n"
     "/wbs — требования WBS 100 и лимиты Jobcenter\n"
     "/limit — лимиты Jobcenter и текущий порог цены\n"
+    "/apply — готовый текст письма и список документов\n"
+    "/apply 2 — то же письмо под квартиру №2 из /list\n"
+    "/status — что делает бот и статус всех источников\n"
     "/set filters.priority_districts Mitte,Friedrichshain — приоритетные районы\n"
     "/set filters.max_walk_min_to_metro 10 — отсев дальше N минут пешком до метро\n"
     "/pause, /resume\n"
@@ -221,6 +233,9 @@ def load_state() -> dict:
     st.setdefault("geo_cache", {})
     st.setdefault("alerts", {})
     st.setdefault("hidden", {})
+    st.setdefault("source_stats", {})
+    st.setdefault("day_stats", {})
+    st.setdefault("daily_summary_day", "")
     st.setdefault("last_run", 0)
     if not isinstance(st["seen"], dict):
         st["seen"] = {}
@@ -234,6 +249,10 @@ def load_state() -> dict:
         st["alerts"] = {}
     if not isinstance(st["hidden"], dict):
         st["hidden"] = {}
+    if not isinstance(st["source_stats"], dict):
+        st["source_stats"] = {}
+    if not isinstance(st["day_stats"], dict):
+        st["day_stats"] = {}
     prune_portal_state(st)
     return st
 
@@ -1206,6 +1225,64 @@ async def send_digest(http, cfg, st) -> int:
     return n
 
 
+async def maybe_send_daily(http, cfg, st) -> int:
+    """Once a day after daily_summary_hour (Berlin time) send a short summary."""
+    try:
+        hour = int(cfg.get("daily_summary_hour", 18))
+    except (TypeError, ValueError):
+        hour = 18
+    if hour < 0:
+        return 0
+    now = datetime.now(BERLIN_TZ)
+    if now.hour < hour:
+        return 0
+    day = now.strftime("%Y-%m-%d")
+    if st.get("daily_summary_day") == day:
+        return 0
+    st["daily_summary_day"] = day
+    subs = list(st.get("subs") or [])
+    if not subs:
+        return 0
+    ds = (st.get("day_stats") or {}).get(day) or {}
+    active = _catalog_rows(st, 10000, cfg)
+    lines = [
+        f"📊 <b>Итог дня</b> ({now.strftime('%d.%m')})",
+        f"Новых квартир: {int(ds.get('new') or 0)}",
+        f"Подешевели: {int(ds.get('price_down') or 0)}",
+        f"Снято с сайта: {int(ds.get('removed') or 0)}",
+        f"Сейчас в базе под фильтры: {len(active)}",
+    ]
+    start_ts = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    fresh = sorted([r for r in active if (r.get("ts") or 0) >= start_ts],
+                   key=lambda r: r.get("ts") or 0, reverse=True)[:3]
+    if fresh:
+        lines.append("")
+        lines.append("Последние новые:")
+        for r in fresh:
+            bits = []
+            if r.get("price"):
+                bits.append(f"{r['price']} €")
+            if r.get("size"):
+                bits.append(f"{_num_fmt(float(r['size']))} м²")
+            if r.get("district"):
+                bits.append(str(r["district"]))
+            head = " · ".join(bits)
+            title = str(r.get("title") or "")[:80]
+            link = html.escape(str(r.get("url") or ""), quote=True)
+            row = f'• <a href="{link}">{html.escape(title)}</a>'
+            if head:
+                row += f" — {html.escape(head)}"
+            lines.append(row)
+    text = "\n".join(lines)
+    n = 0
+    for chat_id in subs:
+        await send(http, cfg, chat_id, text)
+        await asyncio.sleep(0.4)
+        n += 1
+    log.info("daily summary for %s sent to %d chat(s)", day, n)
+    return n
+
+
 # ---------------------------------------------------------------- cycle
 
 def _to_ads(rows: list[dict]) -> list[Ad]:
@@ -1396,6 +1473,31 @@ def _fp_key(ad: Ad) -> str:
     return f"fp:{dev}:{street}:{round(float(ad.size), 1)}:{int(ad.price)}"
 
 
+def _today_berlin() -> str:
+    return datetime.now(BERLIN_TZ).strftime("%Y-%m-%d")
+
+
+def _bump_day(st: dict, key: str, n: int = 1) -> None:
+    ds = st.setdefault("day_stats", {})
+    cur = ds.setdefault(_today_berlin(), {})
+    cur[key] = int(cur.get(key) or 0) + n
+    for old in sorted(ds)[:-14]:
+        ds.pop(old, None)
+
+
+def _fmt_age(sec: int) -> str:
+    sec = max(0, int(sec))
+    if sec < 60:
+        return f"{sec} с"
+    if sec < 3600:
+        return f"{sec // 60} мин"
+    h, m = divmod(sec // 60, 60)
+    if h < 24:
+        return f"{h} ч {m} мин"
+    d, h = divmod(h, 24)
+    return f"{d} д {h} ч"
+
+
 def _real_seen_count(st: dict) -> int:
     return sum(1 for k in st.get("seen") or {}
                if not str(k).startswith(("u:", "fp:")))
@@ -1469,6 +1571,7 @@ async def _mark_removed(http, cfg, st, name, ads, pushed, dl):
             await asyncio.sleep(0.3)
     if gone:
         log.info("portal %s: %d listing(s) removed", name, gone)
+        _bump_day(st, "removed", gone)
     return pushed
 
 
@@ -1504,6 +1607,7 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
                 })
                 if not silent and pushed < MAX_PUSH_PER_RUN:
                     pushed += 1
+                    _bump_day(st, "price_down")
                     text = (f"💶 <b>Цена снижена: {old} € → {ad.price} €</b>\n\n"
                             + render(ad, cfg=cfg))
                     await broadcast(http, cfg, st, text,
@@ -1541,6 +1645,7 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
                             reverse=True)[:MAX_LISTINGS]
             st["listings"] = dict(newest)
             cat = st["listings"]
+        _bump_day(st, "new")
         if silent:
             continue
         if pushed >= MAX_PUSH_PER_RUN:
@@ -1574,7 +1679,13 @@ async def run_cycle(http, cfg, st, dl) -> int:
             ads = await fetcher(http, src_cfg, dl)
         except Exception as exc:
             log.warning("%s failed: %s", name, exc)
+            st.setdefault("source_stats", {})[name] = {
+                "count": 0, "status": "error", "error": str(exc)[:160],
+                "ts": int(time.time())}
             continue
+        st.setdefault("source_stats", {})[name] = {
+            "count": len(ads), "status": "ok", "error": "",
+            "ts": int(time.time())}
         if full_ibw:
             st["ibw_full_scan"] = True
         scanned += len(ads)
@@ -1733,6 +1844,129 @@ async def cmd_limit(http, cfg, chat_id: int):
     await send(http, cfg, chat_id, "<pre>" + html.escape("\n".join(lines)) + "</pre>")
 
 
+async def cmd_status(http, cfg, chat_id: int, st: dict):
+    now = int(time.time())
+    last = int(st.get("last_run") or 0)
+    when = (time.strftime("%d.%m %H:%M UTC", time.gmtime(last))
+            if last else "ещё не было")
+    ago = _fmt_age(now - last) + " назад" if last else "—"
+    active = _catalog_rows(st, 10000, cfg)
+    lines = [
+        f"Цикл: {when} ({ago})",
+        f"Берлин сейчас: {datetime.now(BERLIN_TZ).strftime('%d.%m %H:%M')}",
+        f"Состояние: {'пауза' if st.get('paused') else 'работает'}",
+        f"Подписчиков: {len(st.get('subs') or [])} · в каталоге: {len(active)} · "
+        f"всего в базе: {_real_seen_count(st)} · скрыто: {len(st.get('hidden') or {})}",
+    ]
+    sources = cfg.get("sources") or {}
+    enabled = [n for n, on in sources.items() if on]
+    sstats = st.get("source_stats") or {}
+    lines.append("")
+    lines.append(f"Источники ({len(enabled)} вкл):")
+    for n in enabled:
+        s = sstats.get(n) or {}
+        if s:
+            tail = f"{s.get('count', 0)} шт · {s.get('status', '?')}"
+            if s.get("error") and s.get("status") != "ok":
+                tail += f" · {str(s['error'])[:70]}"
+        else:
+            tail = "ещё не опрашивался"
+        lines.append(f"• {n}: {tail}")
+    pen = portals.enabled_names()
+    pstats = st.get("portal_stats") or {}
+    okp = sum(1 for n in pen
+              if (pstats.get(n) or {}).get("status") == "ok")
+    lines.append("")
+    lines.append(f"Площадки застройщиков: вкл {len(pen)}, ok {okp}")
+    for n in pen:
+        s = pstats.get(n) or {}
+        if s:
+            tail = f"{s.get('count', 0)} шт · {s.get('status', '?')}"
+            if s.get("error") and s.get("status") != "ok":
+                tail += f" · {str(s['error'])[:60]}"
+        else:
+            tail = "ещё не опрашивался"
+        lines.append(f"• {n}: {tail}")
+    ds = (st.get("day_stats") or {}).get(_today_berlin()) or {}
+    lines.append("")
+    lines.append(f"Сегодня: новых {int(ds.get('new') or 0)}, "
+                 f"дешевле {int(ds.get('price_down') or 0)}, "
+                 f"снято {int(ds.get('removed') or 0)}")
+    lines.append("Дневная сводка: " +
+                 (f"в {int(cfg.get('daily_summary_hour', 18))}:00 по Берлину"
+                  if int(cfg.get("daily_summary_hour", 18)) >= 0
+                  else "выключена"))
+    await send(http, cfg, chat_id, "<pre>" + html.escape("\n".join(lines)) + "</pre>")
+
+
+async def cmd_apply(http, cfg, chat_id: int, st: dict, rest: str):
+    h = max(1, int(cfg.get("household_size") or 1))
+    level = int(cfg.get("wbs_level") or 100)
+    ad = None
+    raw = rest.strip()
+    if raw:
+        try:
+            n = int(raw)
+        except ValueError:
+            n = 0
+        rows = _catalog_rows(st, 20, cfg)
+        if 1 <= n <= len(rows):
+            ads = _to_ads([rows[n - 1]])
+            ad = ads[0] if ads else None
+        elif n:
+            await send(http, cfg, chat_id,
+                       f"Нет квартиры №{n}. Посмотри /list и возьми номер оттуда.")
+            return
+    if h == 1:
+        who = f"Ich bin 1 Person und habe einen Wohnberechtigungsschein (WBS {level})."
+    else:
+        who = f"Wir sind {h} Personen und haben einen Wohnberechtigungsschein (WBS {level})."
+    if ad:
+        subj = f"Bewerbung um die Wohnung: {ad.title[:90]}"
+        bits = []
+        if ad.price:
+            bits.append(f"{ad.price} € warm")
+        if ad.size:
+            bits.append(f"{_num_fmt(ad.size)} m²")
+        if ad.rooms:
+            bits.append(f"{_num_fmt(ad.rooms)} Zimmer")
+        if bits:
+            subj += " – " + ", ".join(bits)
+        obj = "die Wohnung (" + ", ".join(bits) + ")" if bits else "die oben genannte Wohnung"
+    else:
+        subj = "Bewerbung um die Wohnung: [название и параметры из объявления]"
+        obj = "die oben genannte Wohnung"
+    letter = (
+        f"Betreff: {subj}\n\n"
+        "Sehr geehrte Damen und Herren,\n\n"
+        f"hiermit bewerbe ich mich um {obj}. {who} Die Warmmiete liegt in meinem Budget.\n\n"
+        "Ich bin zuverlässig, Nichtraucher/in und habe keine Mietschulden. "
+        "Alle Unterlagen reiche ich sofort nach.\n\n"
+        "Mit freundlichen Grüßen\n"
+        "[Имя и фамилия]\n"
+        "[Телефон]\n"
+        "[E-Mail]"
+    )
+    head = "📝 <b>Готовый текст письма</b>"
+    if ad:
+        head += (f'\n🔗 <a href="{html.escape(ad.url, quote=True)}">'
+                 f"{html.escape(ad.title[:100])}</a>")
+    checks = (
+        "📎 <b>Документы для отклика</b>\n"
+        f"• WBS {level} — копия (Wohnberechtigungsschein)\n"
+        "• Паспорт / Aufenthaltstitel\n"
+        "• Доход: Bescheid Jobcenter или справка о зарплате за 3 месяца\n"
+        "• Mietschuldenfreiheitsbescheinigung — справка об отсутствии долгов по аренде\n"
+        "• Mieterselbstauskunft — анкета арендатора от Anbieter\n"
+        "• Если есть: Schwerbehindertenausweis\n"
+        "\n💡 Скопируй текст и отправь через форму или e-mail в объявлении. "
+        "Перед отправкой вставь свои имя, телефон и почту."
+    )
+    await send(http, cfg, chat_id, head + "\n<pre>" + html.escape(letter) + "</pre>")
+    await asyncio.sleep(0.4)
+    await send(http, cfg, chat_id, checks)
+
+
 async def _handle_callback(http, cfg, st, cb: dict):
     cid = ((cb.get("message") or {}).get("chat") or {}).get("id")
     data = str(cb.get("data") or "")
@@ -1808,6 +2042,10 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
         await cmd_wbs(http, cfg, chat_id)
     elif cmd == "/limit":
         await cmd_limit(http, cfg, chat_id)
+    elif cmd == "/apply":
+        await cmd_apply(http, cfg, chat_id, st, rest)
+    elif cmd == "/status":
+        await cmd_status(http, cfg, chat_id, st)
     elif cmd == "/filters":
         await send(http, cfg, chat_id, "<pre>" + html.escape(
             json.dumps(cfg["filters"], indent=2, ensure_ascii=False)) + "</pre>")
@@ -1973,6 +2211,10 @@ async def loop_mode():
                     log.exception("cycle failed")
                 cycle_task = None
                 next_cycle = time.time() + poll_interval
+                try:
+                    await maybe_send_daily(http, cfg, st)
+                except Exception:
+                    log.exception("daily summary failed")
                 dirty = True
             now = time.time()
             if cycle_task is None and (rerun or (not st.get("paused")
