@@ -217,18 +217,59 @@ def _fold(s: str) -> str:
 
 
 def _euro(text) -> int | None:
+    """German price -> int. Handles 1.326,12 € / 894,48 € / 1200 €."""
     if not text:
         return None
     t = str(text).replace("\xa0", " ")
-    m = re.search(r"(\d{1,3}(?:\.\d{3})+|\d+)\s*(?:€|EUR)", t)
+    pat = r"(\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{1,2})?"
+    m = re.search(pat + r"\s*(?:€|EUR)", t)
     if not m:
-        m = re.search(r"(?:€|EUR)\s*(\d{1,3}(?:\.\d{3})+|\d+)", t)
+        m = re.search(r"(?:€|EUR)\s*" + pat, t)
     if not m:
         return None
     try:
-        return int(m.group(1).replace(".", ""))
+        return int(float(m.group(1).replace(".", "")))
     except ValueError:
         return None
+
+
+_SUFFIX_RE = (
+    r"(?i:straße|strasse|str\.|weg|allee|damm|platz|ring|gasse|ufer|chaussee|"
+    r"steig|pfad|zeile|anger|promenade|brücke|bruecke|berg|feld|kamp|blick|"
+    r"siedlung|viertel|tor|wall|deich|garten)"
+)
+_STANDALONE = (
+    r"(?:Straße|Strasse|Weg|Allee|Damm|Platz|Ring|Gasse|Ufer|Chaussee|Steig|"
+    r"Pfad|Zeile|Anger|Promenade|Brücke|Berg|Feld|Kamp|Blick|Siedlung|"
+    r"Viertel|Tor|Wall|Deich|Garten)"
+)
+_WORD = r"[A-ZÄÖÜ][A-Za-zÄÖÜäöüß.-]*"
+_HOUSE = r"(\d{1,4}(?:\s?[a-zA-Z](?![A-Za-z]))?(?:\s?[-–/]\s?\d{1,4}(?:\s?[a-zA-Z](?![A-Za-z]))?)?)"
+_STREET_RE = re.compile(
+    rf"\b((?:{_WORD}{_SUFFIX_RE}|(?:{_WORD}\s+)?{_STANDALONE}))\s+{_HOUSE}(?!\d)"
+)
+
+
+_STREET_NAME_RE = re.compile(rf"\b((?:{_WORD}{_SUFFIX_RE}|(?:{_WORD}\s+)?{_STANDALONE}))\b")
+
+
+def extract_street(text: str, with_number: bool = True) -> str | None:
+    """Pull a German street out of free text ("Stendaler Straße 73").
+    with_number=False returns just the street name when no house number exists."""
+    if not text:
+        return None
+    if with_number:
+        m = _STREET_RE.search(text)
+        if m:
+            name = re.sub(r"\s+", " ", m.group(1)).strip()
+            num = re.sub(r"\s+", " ", m.group(2)).strip()
+            return f"{name} {num}"
+        return None
+    m = _STREET_NAME_RE.search(text)
+    if not m:
+        return None
+    return re.sub(r"\s+", " ", m.group(1)).strip()
+
 
 
 def _num(v, kind=float):
@@ -382,10 +423,12 @@ def _parse_html(name: str, text: str, page_url: str, p: dict) -> list[dict]:
     soup = BeautifulSoup(text, "html.parser")
     out = []
     for card, href in _extract_cards(soup, p):
+        if href.startswith("#"):
+            continue
         absolute = urljoin(page_url, href)
         if not absolute.startswith("http"):
             continue
-        if absolute.rstrip("/") == page_url.rstrip("/"):
+        if absolute.split("#")[0].rstrip("/") == page_url.split("#")[0].rstrip("/"):
             continue
         body = card.get_text(" ", strip=True)
         if len(body) < 15:
@@ -401,6 +444,7 @@ def _parse_html(name: str, text: str, page_url: str, p: dict) -> list[dict]:
         ])))
         price = _euro(_pick(card, p.get("price") or "") or "") or _euro(body)
         district = _pick(card, p.get("district") or "") or _district(body) or "Berlin"
+        street = extract_street(" ".join(filter(None, [title, district, body])))
         out.append({
             "key": _make_key(name, href, p),
             "source": name,
@@ -411,6 +455,8 @@ def _parse_html(name: str, text: str, page_url: str, p: dict) -> list[dict]:
             "rooms": rooms,
             "district": district[:80],
             "body": body[:MAX_BODY],
+            "street": street,
+            "developer": p.get("developer") or name,
         })
     return out
 
@@ -493,9 +539,53 @@ async def _warmup(http, p: dict, dl: Deadline):
 
 def _candidates(p: dict, cached_url: str | None = None) -> list[str]:
     out: list[str] = []
-    for u in [cached_url, *(p.get("url_candidates") or []), p.get("url")]:
+    for u in [p.get("url"), cached_url, *(p.get("url_candidates") or [])]:
         if u and str(u) not in out:
             out.append(str(u))
+    return out
+
+
+def _json_ads(name: str, items: list, p: dict, page_url: str) -> list[dict]:
+    """Map API items to ad dicts using p["map"] (field -> dotted path in item)."""
+    m = p.get("map") or {}
+    out: list[dict] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+
+        def g(field):
+            path = m.get(field) or ""
+            return _walk(it, path) if path else None
+
+        link = g("url")
+        if not link:
+            continue
+        url = urljoin(page_url, str(link))
+        if not url.startswith("http"):
+            continue
+        title = str(g("title") or "Immobilie")
+        district = str(g("district") or "") or "Berlin"
+        body = str(g("body") or "")
+        raw_price = g("price")
+        price = _num(raw_price, int) if raw_price is not None else None
+        if price is None:
+            price = _euro(str(raw_price or ""))
+        ident = g("id")
+        if ident in (None, ""):
+            ident = hashlib.sha1(url.encode()).hexdigest()[:12]
+        out.append({
+            "key": f"portal:{name}:{ident}",
+            "source": name,
+            "title": title[:180],
+            "url": url,
+            "price": price,
+            "size": _num(g("size")),
+            "rooms": _num(g("rooms")),
+            "district": district[:80],
+            "body": body[:MAX_BODY],
+            "street": extract_street(title),
+            "developer": p.get("developer") or name,
+        })
     return out
 
 
@@ -504,13 +594,20 @@ def _parse_page(name: str, text: str, url: str, p: dict) -> list[dict]:
     if kind == "html" or kind == "auto" or kind == "pw":
         return _parse_html(name, text, url, p)
     if kind == "json":
-        data = json.loads(text)
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise PortalError(f"{name}: response is not JSON") from exc
     else:
         data = _next_data(text)
         if data is None:
             raise PortalError(f"{name}: no __NEXT_DATA__")
     items = _walk(data, p.get("items") or "") or []
-    return items if isinstance(items, list) else []
+    if not isinstance(items, list):
+        return []
+    if p.get("map"):
+        return _json_ads(name, items, p, url)
+    return items
 
 
 async def _fetch_one(http, name: str, base_url: str, p: dict,
@@ -556,6 +653,8 @@ async def _fetch_one(http, name: str, base_url: str, p: dict,
             await asyncio.sleep(float(p.get("delay") or 1.2) + random.random() * 0.6)
     seen, uniq = set(), []
     for ad in out:
+        if not isinstance(ad, dict) or not ad.get("key"):
+            continue
         if ad["key"] in seen:
             continue
         seen.add(ad["key"])
