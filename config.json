@@ -1,6 +1,6 @@
 {
   "bot_token": "",
-  "poll_interval_sec": 600,
+  "poll_interval_sec": 120,
   "silent_first_run": true,
   "radius_km": 10,
   "household_size": 1,
