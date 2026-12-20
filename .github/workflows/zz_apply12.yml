@@ -1,0 +1,29 @@
+name: apply12
+on:
+  workflow_dispatch:
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: apply patch
+        run: |
+          mkdir -p parts
+          for n in 00 01 02 03 04; do
+            curl -sfL "https://raw.githubusercontent.com/antifluy/berlin-wbs-bot/${GITHUB_SHA}/parts/f$n" -o "parts/f$n"
+          done
+          cat parts/f00 parts/f01 parts/f02 parts/f03 parts/f04 > p.diff.gz
+          echo "4548bd2cc2e3f09f45ab83d8e6d3200c4699ea605aec0b6e43a6bfe1da563d02  p.diff.gz" | sha256sum -c -
+          gzip -dc p.diff.gz > p.diff
+          git apply --check p.diff
+          git apply p.diff
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+          git add flatbot.py README.md watchdog.py
+          git commit -m "Priority ping, near-match alerts, owner rights, state backup, apply button and reminders"
+          git pull --rebase --autostash -q origin main
+          git push origin HEAD:main
