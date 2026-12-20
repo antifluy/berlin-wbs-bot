@@ -236,7 +236,8 @@
       "rooms": "",
       "district": "",
       "delay": 1.2,
-      "wbs_default": "none"
+      "wbs_default": "none",
+      "detail_price": true
     },
     "vonovia": {
       "enabled": true,
@@ -272,7 +273,8 @@
         "plz"
       ],
       "wbs_default": "unknown",
-      "delay": 0.6
+      "delay": 0.6,
+      "detail_price": true
     },
     "deutsche_wohnen": {
       "enabled": true,
@@ -308,7 +310,8 @@
         "plz"
       ],
       "wbs_default": "unknown",
-      "delay": 0.6
+      "delay": 0.6,
+      "detail_price": true
     },
     "charlotte": {
       "enabled": true,

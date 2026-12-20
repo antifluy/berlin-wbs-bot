@@ -161,6 +161,7 @@ HELP = (
     "/set apply_remind_hours 12 — напоминание об отклике через N часов (0 = выкл)\n"
     "/pause, /resume\n"
     "/stats\n"
+    "/admin — админ-панель: подписчики и их Telegram-аккаунты (только владелец)\n"
     "/stop — отписаться"
 )
 
@@ -293,6 +294,31 @@ def load_state() -> dict:
             st["owner_id"] = int(st["subs"][0])
         except (TypeError, ValueError):
             pass
+    if not st.get("subs_healed"):
+        subs = st.get("subs")
+        if not isinstance(subs, list):
+            subs = []
+        known = set()
+        for c in subs:
+            try:
+                known.add(int(c))
+            except (TypeError, ValueError):
+                pass
+        for uid, u in (st.get("users") or {}).items():
+            if not isinstance(u, dict) or u.get("unsubscribed"):
+                continue
+            if not isinstance(u.get("filters"), dict) or not u.get("filters"):
+                continue
+            try:
+                cid = int(uid)
+            except (TypeError, ValueError):
+                continue
+            if cid not in known:
+                subs.append(cid)
+                known.add(cid)
+                log.info("restored subscriber %s (has personal filters)", cid)
+        st["subs"] = subs
+        st["subs_healed"] = True
     normalize_portal_rows(st)
     prune_portal_state(st)
     return st
@@ -986,8 +1012,6 @@ def _ibw_card(card) -> Ad | None:
     cold = _de_float((_ibw_field(txt, "Kaltmiete") or "").replace("€", ""))
     extras = _de_float((_ibw_field(txt, "Nebenkosten") or "").replace("€", ""))
     warm = _de_float((_ibw_field(txt, "Gesamtmiete") or "").replace("€", ""))
-    if warm is None and cold is not None:
-        warm = cold + (extras or 0)
     size = _de_float((_ibw_field(txt, "Wohnfläche") or "").replace("m²", ""))
     rooms = _de_float(_ibw_field(txt, "Zimmeranzahl"))
     wbs_raw = (_ibw_field(txt, "WBS") or "").lower()
@@ -1437,7 +1461,7 @@ def render(ad: Ad, index: int | None = None, cfg: dict | None = None) -> str:
     else:
         lines.append("📍 Улица: не указана")
     lines.append(f"📐 Площадь: {_num_fmt(ad.size) + ' м²' if ad.size else 'не указана'}")
-    lines.append(f"💶 Цена: {f'{ad.price} €' if ad.price else 'не указана'}")
+    lines.append(f"💶 Цена (тёплая): {f'{ad.price} €' if ad.price else 'не указана'}")
     if ad.rooms:
         lines.append(f"🚪 Комнат: {_num_fmt(ad.rooms)}")
     if district:
@@ -1684,7 +1708,7 @@ async def maybe_send_daily(http, cfg, st) -> int:
             for r in fresh:
                 bits = []
                 if r.get("price"):
-                    bits.append(f"{r['price']} €")
+                    bits.append(f"{r['price']} € тёпл.")
                 if r.get("size"):
                     bits.append(f"{_num_fmt(float(r['size']))} м²")
                 if r.get("district"):
@@ -1971,6 +1995,36 @@ def user_paused(st: dict, chat_id) -> bool:
 def set_user_paused(st: dict, chat_id, flag: bool) -> None:
     users = st.setdefault("users", {})
     users.setdefault(str(chat_id), {})["paused"] = bool(flag)
+
+
+def ensure_subscribed(st: dict, chat_id) -> None:
+    """Add a user to subs unless they pressed /stop."""
+    try:
+        cid = int(chat_id)
+    except (TypeError, ValueError):
+        return
+    u = (st.get("users") or {}).get(str(cid))
+    if isinstance(u, dict) and u.get("unsubscribed"):
+        return
+    subs = st.setdefault("subs", [])
+    if cid not in subs:
+        subs.append(cid)
+
+
+def _save_tg_user(st: dict, chat_id, frm: dict | None) -> None:
+    """Remember the Telegram account (username and name) of the user."""
+    if not isinstance(frm, dict) or not frm:
+        return
+    try:
+        cid = str(int(chat_id))
+    except (TypeError, ValueError):
+        return
+    u = st.setdefault("users", {}).setdefault(cid, {})
+    info = {"username": str(frm.get("username") or ""),
+            "first_name": str(frm.get("first_name") or ""),
+            "last_name": str(frm.get("last_name") or "")}
+    if u.get("tg") != info:
+        u["tg"] = info
 
 
 def _anyone_active(st: dict) -> bool:
@@ -2294,6 +2348,13 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
     for ad in ads:
         if ad.key in st["seen"]:
             existing = cat.get(ad.key)
+            if (isinstance(existing, dict) and not existing.get("removed")
+                    and ad.price and existing.get("price")):
+                if int(ad.price) > int(existing["price"]):
+                    existing["price"] = ad.price
+                    if ad.size:
+                        existing["size"] = ad.size
+                    continue
             if (isinstance(existing, dict) and not existing.get("removed")
                     and ad.price and existing.get("price")
                     and int(ad.price) < int(existing["price"])):
@@ -2836,6 +2897,7 @@ BOT_COMMANDS = [
     ("sources", "Источники объявлений"),
     ("portals", "Площадки застройщиков"),
     ("stats", "Статистика"),
+    ("admin", "👥 Админ-панель (владелец)"),
     ("pause", "Пауза"),
     ("resume", "Продолжить поиск"),
     ("stop", "Отписаться"),
@@ -2946,15 +3008,70 @@ def _search_text(cfg: dict, st: dict, chat_id=None) -> str:
     return "\n".join(lines)
 
 
-def _home_kb(st: dict, chat_id=None) -> dict:
+async def _admin_text(http, cfg, st) -> str:
+    subs: list[int] = []
+    for c in st.get("subs") or []:
+        try:
+            subs.append(int(c))
+        except (TypeError, ValueError):
+            pass
+    users = st.get("users") or {}
+    sub_set = set(subs)
+    order = [str(c) for c in subs]
+    for uid in users:
+        if uid not in order:
+            order.append(str(uid))
+    lines = ["👥 <b>Админ-панель</b>",
+             f"Подписчиков: {len(subs)} · всего пользователей: {len(users)}"]
+    for i, uid in enumerate(order, 1):
+        u = users.get(uid) if isinstance(users.get(uid), dict) else {}
+        tg = u.get("tg") if isinstance(u.get("tg"), dict) else {}
+        if not tg.get("username") and not tg.get("first_name"):
+            try:
+                chat = await tg_call(http, cfg["bot_token"], "getChat",
+                                     chat_id=int(uid))
+                tg = {"username": str(chat.get("username") or ""),
+                      "first_name": str(chat.get("first_name") or ""),
+                      "last_name": str(chat.get("last_name") or "")}
+                node = users.setdefault(uid, {})
+                if isinstance(node, dict):
+                    node["tg"] = tg
+            except Exception as exc:
+                log.info("getChat %s failed: %s", uid, str(exc)[:80])
+                tg = tg if isinstance(tg, dict) else {}
+        name = " ".join(x for x in (tg.get("first_name"), tg.get("last_name")) if x)
+        uname = ("@" + str(tg.get("username")) if tg.get("username")
+                 else "без username")
+        try:
+            cid = int(uid)
+        except (TypeError, ValueError):
+            cid = 0
+        if cid in sub_set:
+            status = "на паузе" if user_paused(st, cid) else "подписан"
+        elif u.get("unsubscribed"):
+            status = "отписался"
+        else:
+            status = "не подписан — нажми /start в боте"
+        role = "владелец, " if is_owner(st, cid, cfg) else ""
+        lines.append("")
+        lines.append(f"{i}. <b>{html.escape(name or 'Без имени')}</b> — "
+                     f"{html.escape(uname)}")
+        lines.append(f"    ID: <code>{html.escape(str(uid))}</code> · {role}{status}")
+    return "\n".join(lines)
+
+
+def _home_kb(st: dict, chat_id=None, cfg: dict | None = None) -> dict:
     paused = user_paused(st, chat_id) if chat_id is not None else bool(st.get("paused"))
     pause = "▶️ Возобновить поиск" if paused else "⏸ Поставить на паузу"
-    return _kb([
+    rows = [
         [_btn(pause, "f|pause")],
         [_btn("⚙️ Изменить критерии", "f|filters"), _btn("⭐ Приоритетные районы", "f|prio")],
         [_btn("📋 Список квартир", "f|list"), _btn("📝 Письмо", "f|apply")],
         [_btn("📊 Статус", "f|status")],
-    ])
+    ]
+    if cfg is not None and chat_id is not None and is_owner(st, chat_id, cfg):
+        rows.append([_btn("👥 Админ-панель", "adm")])
+    return _kb(rows)
 
 
 def _near_menu(cfg: dict):
@@ -3239,7 +3356,7 @@ async def _handle_filter_cb(http, cfg, st, cid: int, data: str, cb: dict):
     ucfg = user_cfg(st, cfg, cid)
     f = ucfg.setdefault("filters", {})
     if action == "home":
-        await _show_menu(http, ucfg, cid, _search_text(ucfg, st, cid), _home_kb(st, cid), mid)
+        await _show_menu(http, ucfg, cid, _search_text(ucfg, st, cid), _home_kb(st, cid, ucfg), mid)
         return
     if action == "filters":
         text, kb = _filters_menu(ucfg)
@@ -3247,7 +3364,7 @@ async def _handle_filter_cb(http, cfg, st, cid: int, data: str, cb: dict):
         return
     if action == "pause":
         set_user_paused(st, cid, not user_paused(st, cid))
-        await _show_menu(http, ucfg, cid, _search_text(ucfg, st, cid), _home_kb(st, cid), mid)
+        await _show_menu(http, ucfg, cid, _search_text(ucfg, st, cid), _home_kb(st, cid, ucfg), mid)
         return
     if action == "list":
         await _send_catalog_page(http, ucfg, st, cid, 0, 5)
@@ -3330,6 +3447,21 @@ async def _handle_callback(http, cfg, st, cb: dict):
         except Exception:
             pass
         return
+    _save_tg_user(st, cid, cb.get("from"))
+    ensure_subscribed(st, cid)
+    if data == "adm":
+        try:
+            await tg_call(http, cfg["bot_token"], "answerCallbackQuery",
+                          callback_query_id=cb.get("id"))
+        except Exception:
+            pass
+        if is_owner(st, cid, cfg):
+            text = await _admin_text(http, cfg, st)
+            kb = _kb([[_btn("🔄 Обновить", "adm")],
+                      [_btn("🏠 Мой поиск", "f|home")]])
+            await _show_menu(http, cfg, cid, text, kb,
+                             (cb.get("message") or {}).get("message_id"))
+        return
     if data.startswith("f|"):
         try:
             await tg_call(http, cfg["bot_token"], "answerCallbackQuery",
@@ -3405,6 +3537,7 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
     text = (msg.get("text") or "").strip()
     ucfg = user_cfg(st, cfg, chat_id)
     user = st.setdefault("users", {}).setdefault(str(chat_id), {})
+    _save_tg_user(st, chat_id, msg.get("from"))
     if int(user.get("kb_v") or 0) < 2:
         guess = (text.split()[0] if text else "").split("@")[0].lower()
         if guess != "/start":
@@ -3412,9 +3545,10 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
                        "Нижние кнопки убраны. Меню — в синей кнопке «Меню» рядом с полем ввода.",
                        reply_markup=REMOVE_KEYBOARD)
         user["kb_v"] = 2
+    ensure_subscribed(st, chat_id)
     if text == BTN_HOME:
         await _show_menu(http, ucfg, chat_id, _search_text(ucfg, st, chat_id),
-                         _home_kb(st, chat_id))
+                         _home_kb(st, chat_id, ucfg))
         return False
     if text == BTN_FILTERS:
         t, kb = _filters_menu(ucfg)
@@ -3437,13 +3571,15 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
     cmd, _, rest = text.partition(" ")
     cmd = cmd.split("@")[0].lower()
     force = False
+    if cmd != "/stop":
+        ensure_subscribed(st, chat_id)
 
     if cmd == "/start":
+        st.setdefault("users", {}).setdefault(str(chat_id), {}).pop("unsubscribed", None)
         if chat_id not in st["subs"]:
             st["subs"].append(chat_id)
         if not st.get("owner_id"):
             st["owner_id"] = int(chat_id)
-        st.setdefault("users", {}).setdefault(str(chat_id), {})
         await send(http, cfg, chat_id,
                    "Подписал. Бот работает постоянно и отвечает за несколько секунд.\n"
                    "Новые квартиры приходят сюда автоматически.\n"
@@ -3451,12 +3587,13 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
                    "«⚙️ Фильтры», «📋 Список квартир», «📝 Письмо», «📊 Статус», «❓ Помощь».\n\n" + HELP,
                    reply_markup=REMOVE_KEYBOARD)
         await _show_menu(http, ucfg, chat_id, _search_text(ucfg, st, chat_id),
-                         _home_kb(st, chat_id))
+                         _home_kb(st, chat_id, ucfg))
     elif cmd == "/menu":
         await _show_menu(http, ucfg, chat_id, _search_text(ucfg, st, chat_id),
-                         _home_kb(st, chat_id))
+                         _home_kb(st, chat_id, ucfg))
     elif cmd == "/stop":
         st["subs"] = [c for c in st["subs"] if c != chat_id]
+        st.setdefault("users", {}).setdefault(str(chat_id), {})["unsubscribed"] = True
         await send(http, cfg, chat_id, "Отписал. Вернёшься — /start.")
     elif cmd == "/pause":
         set_user_paused(st, chat_id, True)
@@ -3572,6 +3709,14 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
                    f"площадок вкл: {len(enabled)}, ok: {ok}\n"
                    f"последний прогон: {when}\n\n"
                    f"{ka_txt}\n{flt_txt}")
+    elif cmd == "/admin":
+        if not is_owner(st, chat_id, cfg):
+            await send(http, cfg, chat_id, "Админ-панель доступна только владельцу.")
+            return False
+        text = await _admin_text(http, cfg, st)
+        kb = _kb([[_btn("🔄 Обновить", "adm")],
+                  [_btn("🏠 Мой поиск", "f|home")]])
+        await _show_menu(http, cfg, chat_id, text, kb)
     elif cmd == "/set":
         await cmd_set(http, ucfg, chat_id, rest, st)
     else:

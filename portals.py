@@ -66,6 +66,7 @@ DEFAULTS = {
     "token_header": "",
     "page_size": 0,
     "wbs_default": "",
+    "detail_price": False,
 }
 
 BASE_HEADERS = {
@@ -235,6 +236,33 @@ def _euro(text) -> int | None:
         return int(float(m.group(1).replace(".", "")))
     except ValueError:
         return None
+
+
+_WARM_RE = re.compile(
+    r"(?:Warmmiete|Gesamtmiete|Miete\s+inkl\.?\s*NK)\s*:?\s*"
+    r"((?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{1,2})?)\s*(?:€|EUR)", re.I)
+_WARM_BEFORE_RE = re.compile(
+    r"((?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{1,2})?)\s*(?:€|EUR)\s*"
+    r"(?:Warmmiete|Gesamtmiete)\b", re.I)
+
+
+def _warm_from_text(text: str) -> int | None:
+    """Warm rent only: Warmmiete / Gesamtmiete / Miete inkl. NK."""
+    t = (text or "").replace("\xa0", " ")
+    m = _WARM_RE.search(t) or _WARM_BEFORE_RE.search(t)
+    if not m:
+        return None
+    try:
+        return int(float(m.group(1).replace(".", "").replace(",", ".")))
+    except ValueError:
+        return None
+
+
+def _html_text(raw: str) -> str:
+    soup = BeautifulSoup(raw or "", "html.parser")
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+    return re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
 
 
 _SUFFIX_RE = (
@@ -751,6 +779,40 @@ def _parse_page(name: str, text: str, url: str, p: dict) -> list[dict]:
     return items
 
 
+async def _apply_detail_prices(http, ads: list[dict], p: dict,
+                               dl: Deadline) -> None:
+    """Use the warm rent from each detail page (list APIs often give cold
+    rent). If the warm rent cannot be read, the price stays empty."""
+    headers = dict(BASE_HEADERS)
+    headers.update(p.get("headers") or {})
+    headers["Accept"] = ("text/html,application/xhtml+xml,application/xml;q=0.9,"
+                         "*/*;q=0.8")
+    sem = asyncio.Semaphore(5)
+
+    async def one(ad: dict) -> None:
+        warm = None
+        async with sem:
+            for attempt in range(2):
+                if dl.expired():
+                    break
+                try:
+                    await asyncio.sleep(0.1)
+                    r = await http.get(ad["url"], headers=headers,
+                                       timeout=dl.timeout(REQUEST_TIMEOUT),
+                                       follow_redirects=True)
+                    if r.status_code == 200:
+                        warm = _warm_from_text(_html_text(r.text))
+                        if warm is not None:
+                            break
+                except httpx.HTTPError as exc:
+                    log.info("%s detail price net: %s", ad.get("source"),
+                             type(exc).__name__)
+                await asyncio.sleep(0.8 + attempt)
+        ad["price"] = warm
+
+    await asyncio.gather(*(one(ad) for ad in ads))
+
+
 async def _fetch_one(http, name: str, base_url: str, p: dict,
                      dl=NULL_DL) -> list[dict]:
     headers = dict(BASE_HEADERS)
@@ -832,6 +894,8 @@ async def _fetch_one(http, name: str, base_url: str, p: dict,
         uniq.append(ad)
     if not uniq:
         raise PortalEmpty(f"{name}: 200 OK, zero listings ({base_url})")
+    if p.get("detail_price"):
+        await _apply_detail_prices(http, uniq, p, dl)
     return uniq
 
 
