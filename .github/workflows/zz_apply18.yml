@@ -1,0 +1,35 @@
+name: zz-apply18
+on:
+  push:
+    paths:
+      - '.github/workflows/zz_apply18.yml'
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: apply patch
+        run: |
+          set -euo pipefail
+          cat parts18/f00 > /tmp/p.gz
+          echo "cb6a23f8d4a631f7080a0708b2f6291ce63357a581761ec5bdadaa7dcf2c64fe  /tmp/p.gz" | sha256sum -c -
+          gunzip -c /tmp/p.gz > /tmp/p.diff
+          git apply --check /tmp/p.diff
+          git apply /tmp/p.diff
+          python3 -m py_compile flatbot.py portals.py
+          python3 -c "import json; json.load(open('portals.json'))"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add flatbot.py portals.py portals.json
+          git commit -m "Fix Adler district and WBS detection"
+          for i in 1 2 3 4 5; do
+            git fetch origin main
+            git rebase origin/main || { git rebase --abort || true; }
+            if git push origin HEAD:main; then exit 0; fi
+            sleep 3
+          done
+          exit 1
