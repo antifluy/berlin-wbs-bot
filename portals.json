@@ -1,5 +1,53 @@
 {
   "portals": {
+    "adler": {
+      "enabled": true,
+      "kind": "html",
+      "developer": "Adler Group",
+      "home": "https://www.adler-group.com/",
+      "url": "https://www.adler-group.com/suche/wohnung",
+      "url_candidates": [],
+      "pages": 1,
+      "page_url": "",
+      "card": "div.single-object",
+      "link": "a[href*='/expose']",
+      "href_re": "/expose",
+      "ignore_href_re": "/(suche/wohnung|suche)/?$",
+      "id_re": "listing[^=]*=(\\d+)",
+      "title": "div.object-headline h3|h3",
+      "price": "",
+      "size": "",
+      "rooms": "",
+      "district": "",
+      "delay": 1.2
+    },
+    "berlinovo": {
+      "enabled": true,
+      "kind": "json",
+      "developer": "Berlinovo",
+      "home": "https://berlinovo.de/",
+      "url": "https://www.berlinovo.de/de/json/apartments",
+      "url_candidates": [],
+      "pages": 1,
+      "page_url": "",
+      "items": "",
+      "map": {
+        "id": "url",
+        "title": "title",
+        "url": "url",
+        "price": "basic_total_rent",
+        "size": "basic_net_area",
+        "rooms": "basic_rooms",
+        "district": "filter_territorial_entity",
+        "body": "title",
+        "wbs": "tag_wbs"
+      },
+      "body_extra": [
+        "location_address",
+        "available_date"
+      ],
+      "delay": 0.5
+    },
     "degewo": {
       "enabled": true,
       "kind": "html",

@@ -150,8 +150,9 @@ HELP = (
     "/apply — готовый текст письма и список документов\n"
     "/apply 2 — то же письмо под квартиру №2 из /list\n"
     "/status — что делает бот и статус всех источников\n"
-    "/menu — кнопки: мой поиск и критерии\n"
-    "⚙️ Фильтры внизу экрана — меню: цена, площадь, комнаты, районы, метро, WBS\n"
+    "/menu — меню: мой поиск и критерии\n"
+    "Меню — в синей кнопке «Меню» рядом с полем ввода: «🏠 Мой поиск», «⚙️ Фильтры», «📋 Список квартир», «📝 Письмо», «📊 Статус», «❓ Помощь»\n"
+    "⚙️ Фильтры — меню: цена, площадь, комнаты, районы, метро, WBS\n"
     "⭐ Приоритетные районы — кнопки с названиями в «⚙️ Фильтры → ⭐ Приоритетные районы»\n"
     "/set filters.max_walk_min_to_metro 10 — отсев дальше N минут пешком до метро\n"
     "/set filters.priority_districts Mitte,Pankow — приоритетные районы (⭐ и быстрый пинг)\n"
@@ -2675,15 +2676,7 @@ BTN_APPLY = "📝 Письмо"
 BTN_STATUS = "📊 Статус"
 BTN_HELP = "❓ Помощь"
 
-MAIN_KEYBOARD = {
-    "keyboard": [
-        [{"text": BTN_HOME}, {"text": BTN_FILTERS}],
-        [{"text": BTN_LIST}, {"text": BTN_APPLY}],
-        [{"text": BTN_STATUS}, {"text": BTN_HELP}],
-    ],
-    "resize_keyboard": True,
-    "is_persistent": True,
-}
+REMOVE_KEYBOARD = {"remove_keyboard": True}
 
 UI_KEYS = {
     "rent": "filters.max_rent_warm",
@@ -2703,21 +2696,21 @@ CHANCE_UI = [("high", "высокий"), ("medium", "средний"),
              ("low", "низкий"), ("any", "любой")]
 
 BOT_COMMANDS = [
-    ("menu", "Меню: мой поиск и фильтры"),
-    ("list", "Список найденных квартир"),
-    ("apply", "Письмо арендодателю и документы"),
-    ("status", "Статус поиска и источников"),
+    ("menu", "🏠 Мой поиск — сводка и пауза"),
+    ("filters", "⚙️ Фильтры — цена, площадь, комнаты, районы"),
+    ("list", "📋 Список квартир"),
+    ("apply", "📝 Письмо арендодателю"),
+    ("status", "📊 Статус поиска"),
+    ("help", "❓ Помощь"),
     ("limit", "Лимиты Jobcenter"),
     ("wbs", "Требования WBS"),
     ("now", "Проверить площадки сейчас"),
-    ("filters", "Критерии поиска"),
     ("sources", "Источники объявлений"),
     ("portals", "Площадки застройщиков"),
     ("stats", "Статистика"),
     ("pause", "Пауза"),
     ("resume", "Продолжить поиск"),
     ("stop", "Отписаться"),
-    ("help", "Помощь"),
 ]
 
 
@@ -3103,6 +3096,11 @@ async def register_commands(http, cfg):
                                 for c, d in BOT_COMMANDS])
     except Exception as exc:
         log.info("setMyCommands failed: %s", str(exc)[:80])
+    try:
+        await tg_call(http, cfg["bot_token"], "setChatMenuButton",
+                      menu_button={"type": "commands"})
+    except Exception as exc:
+        log.info("setChatMenuButton failed: %s", str(exc)[:80])
 
 
 async def _handle_filter_cb(http, cfg, st, cid: int, data: str, cb: dict):
@@ -3278,6 +3276,14 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
     chat_id = msg["chat"]["id"]
     text = (msg.get("text") or "").strip()
     ucfg = user_cfg(st, cfg, chat_id)
+    user = st.setdefault("users", {}).setdefault(str(chat_id), {})
+    if int(user.get("kb_v") or 0) < 2:
+        guess = (text.split()[0] if text else "").split("@")[0].lower()
+        if guess != "/start":
+            await send(http, cfg, chat_id,
+                       "Нижние кнопки убраны. Меню — в синей кнопке «Меню» рядом с полем ввода.",
+                       reply_markup=REMOVE_KEYBOARD)
+        user["kb_v"] = 2
     if text == BTN_HOME:
         await _show_menu(http, ucfg, chat_id, _search_text(ucfg, st, chat_id),
                          _home_kb(st, chat_id))
@@ -3296,7 +3302,7 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
         await cmd_status(http, ucfg, chat_id, st)
         return False
     if text == BTN_HELP:
-        await send(http, ucfg, chat_id, HELP, reply_markup=MAIN_KEYBOARD)
+        await send(http, ucfg, chat_id, HELP)
         return False
     if not text.startswith("/"):
         return False
@@ -3313,14 +3319,14 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
         await send(http, cfg, chat_id,
                    "Подписал. Бот работает постоянно и отвечает за несколько секунд.\n"
                    "Новые квартиры приходят сюда автоматически.\n"
-                   "Кнопки внизу экрана: «⚙️ Фильтры» — выбрать цену, площадь, комнаты, "
-                   "районы и метро; «🏠 Мой поиск» — сводка и пауза.\n\n" + HELP,
-                   reply_markup=MAIN_KEYBOARD)
+                   "Меню — в синей кнопке «Меню» рядом с полем ввода: «🏠 Мой поиск», "
+                   "«⚙️ Фильтры», «📋 Список квартир», «📝 Письмо», «📊 Статус», «❓ Помощь».\n\n" + HELP,
+                   reply_markup=REMOVE_KEYBOARD)
+        await _show_menu(http, ucfg, chat_id, _search_text(ucfg, st, chat_id),
+                         _home_kb(st, chat_id))
     elif cmd == "/menu":
         await _show_menu(http, ucfg, chat_id, _search_text(ucfg, st, chat_id),
                          _home_kb(st, chat_id))
-        await send(http, ucfg, chat_id, "Кнопки меню включены.",
-                   reply_markup=MAIN_KEYBOARD)
     elif cmd == "/stop":
         st["subs"] = [c for c in st["subs"] if c != chat_id]
         await send(http, cfg, chat_id, "Отписал. Вернёшься — /start.")
@@ -3441,7 +3447,7 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
     elif cmd == "/set":
         await cmd_set(http, ucfg, chat_id, rest, st)
     else:
-        await send(http, ucfg, chat_id, HELP, reply_markup=MAIN_KEYBOARD)
+        await send(http, ucfg, chat_id, HELP)
     return force
 
 

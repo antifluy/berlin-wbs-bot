@@ -293,7 +293,7 @@ def _num(v, kind=float):
 def _size_rooms(text) -> tuple[float | None, float | None]:
     t = text or ""
     size = rooms = None
-    m = re.search(r"(\d+(?:[.,]\d+)?)\s*m²", t)
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:m²|qm|m2)", t, re.I)
     if m:
         size = _num(m.group(1))
     m = (re.search(r"(\d+(?:[.,]\d+)?)\s*-?\s*(?:Zimmer|Zi\.)", t, re.I)
@@ -301,7 +301,7 @@ def _size_rooms(text) -> tuple[float | None, float | None]:
     if m:
         rooms = _num(m.group(1))
     if size is None:
-        m = re.search(r"\b(\d+)\s+(\d+(?:[.,]\d+)?)\s*m²", t)
+        m = re.search(r"\b(\d+)\s+(\d+(?:[.,]\d+)?)\s*(?:m²|qm|m2)", t, re.I)
         if m:
             rooms = rooms if rooms is not None else _num(m.group(1))
             size = _num(m.group(2))
@@ -591,6 +591,16 @@ def _json_ads(name: str, items: list, p: dict, page_url: str) -> list[dict]:
             price = _euro(str(raw_price or ""))
         if ident in (None, ""):
             ident = hashlib.sha1(url.encode()).hexdigest()[:12]
+        wbs = ""
+        wbs_raw = g("wbs")
+        if wbs_raw not in (None, ""):
+            ws = str(wbs_raw).strip().lower()
+            if ws in ("1", "true", "ja", "yes", "required", "erforderlich"):
+                wbs = "required"
+            elif ws in ("0", "false", "nein", "no", "none"):
+                wbs = "none"
+            else:
+                wbs = "unknown"
         out.append({
             "key": f"portal:{name}:{ident}",
             "source": name,
@@ -603,6 +613,7 @@ def _json_ads(name: str, items: list, p: dict, page_url: str) -> list[dict]:
             "body": body[:MAX_BODY],
             "street": extract_street(title),
             "developer": p.get("developer") or name,
+            "wbs": wbs,
         })
     return out
 
@@ -773,7 +784,11 @@ async def fetch(http, name: str, p: dict | None = None,
             except httpx.HTTPError as exc:
                 errors.append(f"{base_url}: {type(exc).__name__}")
             except PortalError as exc:
-                errors.append(str(exc))
+                msg = str(exc)
+                errors.append(msg)
+                if re.search(r"HTTP 5\d\d", msg):
+                    await asyncio.sleep(1.0 + attempt * 1.5)
+                    continue
                 break
             await asyncio.sleep(1.0 + attempt * 1.5)
     if not dl.expired():
