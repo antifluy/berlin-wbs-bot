@@ -214,6 +214,30 @@ class LetterTests(BotCase):
         self.assertIn("Betreff:", head + checks)
         self.assertIn("WBS 100", checks)
 
+    def test_owner_letter_has_personal_details(self):
+        st = mkst(owner_id=111)
+        ad = mkad("portal:howoge:78", "howoge", "https://www.howoge.de/x/78")
+        st["listings"][ad.key] = row_of(ad)
+        asyncio.run(flatbot._handle_callback(
+            None, self.cfg, st, self.cb("letter|" + ad.key, cid=111)))
+        letter = self.sent[0][1]
+        self.assertIn("beim Jobcenter", letter)
+        self.assertIn("suche eine Arbeit", letter)
+        self.assertIn("ruhig und gelassen", letter)
+        self.assertIn("keine schlechten Gewohnheiten", letter)
+        self.assertIn("keine Haustiere", letter)
+
+    def test_non_owner_letter_keeps_standard_text(self):
+        st = mkst(owner_id=111)
+        ad = mkad("portal:howoge:79", "howoge", "https://www.howoge.de/x/79")
+        st["listings"][ad.key] = row_of(ad)
+        asyncio.run(flatbot._handle_callback(
+            None, self.cfg, st, self.cb("letter|" + ad.key, cid=222)))
+        letter = self.sent[0][1]
+        self.assertNotIn("Jobcenter", letter)
+        self.assertNotIn("Haustiere", letter)
+        self.assertIn("Nichtraucher/in", letter)
+
     def test_letter_callback_unknown_flat(self):
         st = mkst()
         asyncio.run(flatbot._handle_callback(

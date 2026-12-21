@@ -3701,12 +3701,13 @@ async def cmd_apply(http, cfg, chat_id: int, st: dict, rest: str):
             await send(http, cfg, chat_id,
                        f"Нет квартиры №{n}. Посмотри /list и возьми номер оттуда.")
             return
-    await _send_apply_letter(http, cfg, chat_id, ad)
+    await _send_apply_letter(http, cfg, chat_id, ad, st)
 
 
-async def _send_apply_letter(http, cfg, chat_id: int, ad: Ad | None = None):
+async def _send_apply_letter(http, cfg, chat_id: int, ad: Ad | None = None,
+                             st: dict | None = None):
     """Send the German application letter and document checklist for one flat
-    (or the generic template when ad is None)."""
+    (or the generic template when ad is None). The owner gets personal details."""
     h = max(1, int(cfg.get("household_size") or 1))
     level = int(cfg.get("wbs_level") or 100)
     if h == 1:
@@ -3728,12 +3729,18 @@ async def _send_apply_letter(http, cfg, chat_id: int, ad: Ad | None = None):
     else:
         subj = "Bewerbung um die Wohnung: [название и параметры из объявления]"
         obj = "die oben genannte Wohnung"
+    extra = ""
+    if st is not None and is_owner(st, chat_id, cfg):
+        extra = " Ich bin derzeit beim Jobcenter und suche eine Arbeit."
+        traits = ("Ich bin zuverlässig, ruhig und gelassen, habe keine schlechten "
+                  "Gewohnheiten, keine Haustiere und keine Mietschulden. ")
+    else:
+        traits = "Ich bin zuverlässig, Nichtraucher/in und habe keine Mietschulden. "
     letter = (
         f"Betreff: {subj}\n\n"
         "Sehr geehrte Damen und Herren,\n\n"
-        f"hiermit bewerbe ich mich um {obj}. {who} Die Warmmiete liegt in meinem Budget.\n\n"
-        "Ich bin zuverlässig, Nichtraucher/in und habe keine Mietschulden. "
-        "Alle Unterlagen reiche ich sofort nach.\n\n"
+        f"hiermit bewerbe ich mich um {obj}. {who} Die Warmmiete liegt in meinem Budget.{extra}\n\n"
+        f"{traits}Alle Unterlagen reiche ich sofort nach.\n\n"
         "Mit freundlichen Grüßen\n"
         "[Имя и фамилия]\n"
         "[Телефон]\n"
@@ -4560,7 +4567,7 @@ async def _handle_callback(http, cfg, st, cb: dict):
         except Exception:
             pass
         try:
-            await _send_apply_letter(http, user_cfg(st, cfg, cid), cid, ad)
+            await _send_apply_letter(http, user_cfg(st, cfg, cid), cid, ad, st)
         except Exception:
             log.exception("letter send failed")
         return
