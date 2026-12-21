@@ -2318,22 +2318,22 @@ def _norm_rooms(v) -> float | None:
     return round(f, 1) if f > 0 else None
 
 
-def _same_flat_other_source(ad: Ad, cat: dict) -> bool:
-    """True when the catalog already has this flat from another site.
-    inberlinwohnen and landlord portals round size and warm rent a little
-    differently (374 € vs 375 €), so compare with a small tolerance."""
+def _same_flat_key(ad: Ad, cat: dict) -> str | None:
+    """Key of the catalog row from another site that is this same flat, or
+    None. inberlinwohnen and landlord portals round size and warm rent a
+    little differently (374 € vs 375 €), so compare with a small tolerance."""
     url_id = _url_id_key(ad.url)
     street = _street_key(ad.street)
     rooms = _norm_rooms(ad.rooms)
     size = float(ad.size) if ad.size is not None else None
     price = int(ad.price) if ad.price is not None else None
-    for row in (cat or {}).values():
+    for key, row in (cat or {}).items():
         if not isinstance(row, dict) or row.get("removed"):
             continue
         if row.get("source") == ad.source:
             continue
         if url_id and _url_id_key(str(row.get("url") or "")) == url_id:
-            return True
+            return key
         if not street or size is None or price is None:
             continue
         if _street_key(str(row.get("street") or "")) != street:
@@ -2354,8 +2354,66 @@ def _same_flat_other_source(ad: Ad, cat: dict) -> bool:
                 continue
         elif rooms != rrooms:
             continue
-        return True
-    return False
+        return key
+    return None
+
+
+def _same_flat_other_source(ad: Ad, cat: dict) -> bool:
+    """True when the catalog already has this flat from another site."""
+    return bool(_same_flat_key(ad, cat))
+
+
+DEDUP_CLEANUP = 1
+
+
+def cleanup_old_duplicates(st: dict) -> int:
+    """One-time removal of cross-site duplicates stored before the tolerant
+    same-flat check existed. Keeps the landlord portal row over
+    inberlinwohnen, then the oldest row, and moves per-user marks (hidden,
+    applied, reminded) of a dropped row to the kept row."""
+    cat = st.get("listings")
+    if (not isinstance(cat, dict)
+            or int(st.get("dedup_cleanup") or 0) >= DEDUP_CLEANUP):
+        return 0
+    active = [(str(k), r) for k, r in cat.items()
+              if isinstance(r, dict) and not r.get("removed")]
+    active.sort(key=lambda kv: (1 if kv[1].get("source") == "inberlinwohnen"
+                                else 0,
+                                int(kv[1].get("ts") or kv[1].get("added") or 0),
+                                kv[0]))
+    kept: dict = {}
+    moved: dict[str, str] = {}
+    for key, row in active:
+        ads = _to_ads([row])
+        target = _same_flat_key(ads[0], kept) if ads else None
+        if target:
+            moved[key] = target
+        else:
+            kept[key] = row
+    if moved:
+        st["listings"] = {
+            k: r for k, r in cat.items()
+            if k not in moved or (isinstance(r, dict) and r.get("removed"))}
+        for field in ("hidden", "hidden_by_user", "applied_by_user",
+                      "reminded_by_user"):
+            node = st.get(field)
+            if not isinstance(node, dict):
+                continue
+            maps = ([node] if field == "hidden" else
+                    [m for m in node.values() if isinstance(m, dict)])
+            for marks in maps:
+                for old, new in moved.items():
+                    if old in marks:
+                        ts = marks.pop(old)
+                        if new not in marks:
+                            marks[new] = ts
+        st["last_catalog_count"] = sum(
+            1 for r in st["listings"].values()
+            if isinstance(r, dict) and not r.get("removed"))
+        log.info("dedup cleanup: dropped %d old duplicate(s): %s",
+                 len(moved), ", ".join(sorted(moved)))
+    st["dedup_cleanup"] = DEDUP_CLEANUP
+    return len(moved)
 
 
 PER_USER_KEYS = {
@@ -4310,6 +4368,8 @@ async def one_pass():
     log.info("run start pid=%s budget=%ss", os.getpid(), RUN_BUDGET_SEC)
     cfg = load_config()
     st = load_state()
+    if cleanup_old_duplicates(st):
+        save_state(st)
     dl = portals.Deadline(RUN_BUDGET_SEC)
     async with httpx.AsyncClient(follow_redirects=True,
                                  timeout=httpx.Timeout(REQUEST_TIMEOUT)) as http:
@@ -4339,6 +4399,8 @@ async def loop_mode():
     started = time.time()
     cfg = load_config()
     st = load_state()
+    if cleanup_old_duplicates(st):
+        save_state(st)
     poll_interval = max(60, int(cfg.get("poll_interval_sec", 180)))
     log.info("loop start pid=%s max=%ss poll=%ss", os.getpid(),
              LOOP_MAX_SEC, poll_interval)
