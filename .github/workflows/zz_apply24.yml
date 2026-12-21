@@ -1,0 +1,48 @@
+name: zz-apply24
+
+on:
+  push:
+    paths:
+      - '.github/workflows/zz_apply24.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zz-apply24
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: apply patch
+        run: |
+          set -euo pipefail
+          git config user.name "flatbot"
+          git config user.email "flatbot@users.noreply.github.com"
+          cat .apply24/f* | base64 -d > /tmp/patch.diff.gz
+          echo "21a00c9b07dab72b9e4bd341d3beed2de41702e972c3214c33bd032328017757  /tmp/patch.diff.gz" | sha256sum -c -
+          gunzip -c /tmp/patch.diff.gz > /tmp/patch.diff
+          git apply --whitespace=nowarn /tmp/patch.diff
+          python3 -m py_compile flatbot.py portals.py watchdog.py
+          python3 -c "import json; json.load(open('portals.json')); json.load(open('config.json'))"
+          git add flatbot.py README.md
+          git commit -m "Add new-listing emoji, posting date and cross-source dedup"
+          for i in 1 2 3 4 5; do
+            if git pull --rebase --autostash -q origin main && git push -q origin HEAD:main; then
+              exit 0
+            fi
+            git rebase --abort 2>/dev/null || true
+            sleep 4
+          done
+          echo "push failed" >&2
+          exit 1
