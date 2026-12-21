@@ -1686,6 +1686,11 @@ async def drain_outbox(http, cfg, st: dict, dl) -> int:
             keep.append(item)
             continue
         key = str(item.get("key") or "") or None
+        if key and (_key_flat_marked(st, cid, key, "hidden_by_user")
+                    or _key_flat_marked(st, cid, key, "applied_by_user")):
+            log.info("outbox skipped %s for %s: flat is marked",
+                     item.get("kind"), cid)
+            continue
         markup = _page_keyboard([key], chat_id=cid, st=st) if key else None
         res = await send_status(http, cfg, int(cid), text, markup)
         if res == "ok":
@@ -1800,13 +1805,12 @@ async def broadcast(http, cfg, st, text: str, reply_markup: dict | None = None):
 def _page_keyboard(keys: list[str], next_offset: int | None = None,
                    chat_id=None, st: dict | None = None) -> dict | None:
     rows: list[list[dict]] = []
-    applied = (user_applied(st, chat_id)
-               if (st is not None and chat_id is not None) else {})
     for i, key in enumerate(keys):
         if not key or len("hide|" + str(key)) > 64:
             continue
         suffix = f" {i + 1}" if len(keys) > 1 else ""
-        done = str(key) in applied
+        done = (_key_flat_marked(st, chat_id, key, "applied_by_user")
+                if (st is not None and chat_id is not None) else False)
         rows.append([
             {"text": f"🙈 Скрыть{suffix}", "callback_data": "hide|" + str(key)},
             {"text": (f"✅ Отправлено{suffix}" if done
@@ -1841,7 +1845,8 @@ def _catalog_rows(st: dict, limit: int, cfg: dict | None = None,
         legacy = st.get("hidden") or {}
         mine = (st.get("hidden_by_user") or {}).get(str(chat_id)) or {}
         rows = [r for r in rows
-                if r.get("key") not in legacy and r.get("key") not in mine]
+                if r.get("key") not in legacy and r.get("key") not in mine
+                and not _row_flat_marked(st, chat_id, r, "hidden_by_user")]
     rows.sort(key=lambda r: (1 if _is_developer_ad(r) else 0,
                              1 if _priority_of(r, cfg) else 0,
                              r.get("ts") or 0),
@@ -1947,7 +1952,6 @@ async def maybe_send_reminders(http, cfg, st) -> int:
             hours = 12.0
         if hours <= 0:
             continue
-        applied = user_applied(st, cid)
         reminded = user_reminded(st, cid)
         for old in list(reminded):
             if old not in cat or now - int(reminded.get(old) or 0) > 30 * 86400:
@@ -1958,7 +1962,8 @@ async def maybe_send_reminders(http, cfg, st) -> int:
             if sent_here >= 5:
                 break
             key = str(r.get("key") or "")
-            if not key or key in applied or key in reminded:
+            if (not key or key in reminded
+                    or _key_flat_marked(st, cid, key, "applied_by_user")):
                 continue
             added = int(r.get("added") or r.get("ts") or 0)
             if not added or now - added < hours * 3600:
@@ -2008,7 +2013,9 @@ async def maybe_send_daily(http, cfg, st) -> int:
             f"Снято с сайта: {int(ds.get('removed') or 0)}",
             f"Сейчас в базе под твои фильтры: {len(active)}",
         ]
-        fresh = sorted([r for r in active if (r.get("ts") or 0) >= start_ts],
+        fresh = sorted([r for r in active if (r.get("ts") or 0) >= start_ts
+                        and not _row_flat_marked(st, chat_id, r,
+                                                 "applied_by_user")],
                        key=lambda r: r.get("ts") or 0, reverse=True)[:3]
         if fresh:
             lines.append("")
@@ -2318,43 +2325,90 @@ def _norm_rooms(v) -> float | None:
     return round(f, 1) if f > 0 else None
 
 
-def _same_flat_key(ad: Ad, cat: dict) -> str | None:
-    """Key of the catalog row from another site that is this same flat, or
-    None. inberlinwohnen and landlord portals round size and warm rent a
-    little differently (374 € vs 375 €), so compare with a small tolerance."""
-    url_id = _url_id_key(ad.url)
+def _flat_same_row(ad: Ad, row: dict) -> bool:
+    """True when the ad and a stored catalog row are the same flat. Exact
+    URL, URL id and exact fingerprint always count. A small size/rent
+    tolerance counts only for another site, because inberlinwohnen and
+    landlord portals round them a little differently (374 € vs 375 €)."""
+    if not isinstance(row, dict):
+        return False
+    url = str(row.get("url") or "")
+    if url and ad.url:
+        if _canon_url(ad.url) == _canon_url(url):
+            return True
+        uid = _url_id_key(ad.url)
+        if uid and uid == _url_id_key(url):
+            return True
     street = _street_key(ad.street)
+    if not street or _street_key(str(row.get("street") or "")) != street:
+        return False
     rooms = _norm_rooms(ad.rooms)
+    rrooms = _norm_rooms(row.get("rooms"))
+    if rooms is not None and rrooms is not None:
+        if abs(rooms - rrooms) > 0.1:
+            return False
+    elif rooms != rrooms:
+        return False
     size = float(ad.size) if ad.size is not None else None
     price = int(ad.price) if ad.price is not None else None
+    if size is None or price is None:
+        return False
+    try:
+        rsize = float(row.get("size"))
+        rprice = int(row.get("price"))
+    except (TypeError, ValueError):
+        return False
+    if row.get("source") == ad.source:
+        return (round(rsize, 1) == round(size, 1) and rprice == price)
+    if abs(rsize - size) > 0.3:
+        return False
+    tol = max(5, int(round(price * 0.01)))
+    return abs(rprice - price) <= tol
+
+
+def _mark_same_row(ad: Ad, row: dict) -> bool:
+    """Same flat for per-user marks. Like _flat_same_row, but a price change
+    does not break the match between sites: a rent drop must not bring back
+    a flat the user hid or already applied to."""
+    if not isinstance(row, dict):
+        return False
+    url = str(row.get("url") or "")
+    if url and ad.url:
+        if _canon_url(ad.url) == _canon_url(url):
+            return True
+        uid = _url_id_key(ad.url)
+        if uid and uid == _url_id_key(url):
+            return True
+    if row.get("source") == ad.source:
+        return _flat_same_row(ad, row)
+    street = _street_key(ad.street)
+    if not street or _street_key(str(row.get("street") or "")) != street:
+        return False
+    rooms = _norm_rooms(ad.rooms)
+    rrooms = _norm_rooms(row.get("rooms"))
+    if rooms is not None and rrooms is not None:
+        if abs(rooms - rrooms) > 0.1:
+            return False
+    elif rooms != rrooms:
+        return False
+    size = float(ad.size) if ad.size is not None else None
+    try:
+        rsize = float(row.get("size"))
+    except (TypeError, ValueError):
+        return False
+    return size is not None and abs(rsize - size) <= 0.3
+
+
+def _same_flat_key(ad: Ad, cat: dict) -> str | None:
+    """Key of the catalog row from another site that is this same flat, or
+    None."""
     for key, row in (cat or {}).items():
         if not isinstance(row, dict) or row.get("removed"):
             continue
         if row.get("source") == ad.source:
             continue
-        if url_id and _url_id_key(str(row.get("url") or "")) == url_id:
+        if _flat_same_row(ad, row):
             return key
-        if not street or size is None or price is None:
-            continue
-        if _street_key(str(row.get("street") or "")) != street:
-            continue
-        try:
-            rsize = float(row.get("size"))
-            rprice = int(row.get("price"))
-        except (TypeError, ValueError):
-            continue
-        if abs(rsize - size) > 0.3:
-            continue
-        tol = max(5, int(round(price * 0.01)))
-        if abs(rprice - price) > tol:
-            continue
-        rrooms = _norm_rooms(row.get("rooms"))
-        if rooms is not None and rrooms is not None:
-            if abs(rooms - rrooms) > 0.1:
-                continue
-        elif rooms != rrooms:
-            continue
-        return key
     return None
 
 
@@ -2414,6 +2468,141 @@ def cleanup_old_duplicates(st: dict) -> int:
                  len(moved), ", ".join(sorted(moved)))
     st["dedup_cleanup"] = DEDUP_CLEANUP
     return len(moved)
+
+
+MARK_ALIAS_VERSION = 1
+
+
+def _is_mark_alias(key) -> bool:
+    return str(key).startswith("~")
+
+
+def _flat_alias_keys(ad: Ad) -> list[str]:
+    """Flat identities stored next to the listing key in per-user marks,
+    so a mark still works when the listing gets a new key or its row is gone."""
+    out: list[str] = []
+    u = _canon_url(ad.url)
+    if u:
+        out.append("~u:" + u)
+    uid = _url_id_key(ad.url)
+    if uid:
+        out.append("~id:" + uid)
+    fp = _fp_key(ad)
+    if fp:
+        out.append("~" + fp)
+    return out
+
+
+def _marks_for(st: dict, field: str, chat_id) -> dict:
+    node = (st.get(field) or {}).get(str(chat_id))
+    return node if isinstance(node, dict) else {}
+
+
+def _flat_marked(st: dict, chat_id, ad: Ad, field: str) -> bool:
+    """True when this user hid or applied to this flat in any form: the same
+    listing key, a saved alias, or another copy of the same flat."""
+    marks = _marks_for(st, field, chat_id)
+    if not marks:
+        return False
+    if ad.key in marks:
+        return True
+    if any(a in marks for a in _flat_alias_keys(ad)):
+        return True
+    rows = st.get("listings")
+    if not isinstance(rows, dict):
+        return False
+    for mk in marks:
+        if _is_mark_alias(mk):
+            continue
+        row = rows.get(mk)
+        if isinstance(row, dict) and _mark_same_row(ad, row):
+            return True
+    return False
+
+
+def _ad_marked(st: dict, chat_id, ad: Ad) -> bool:
+    return (_flat_marked(st, chat_id, ad, "hidden_by_user")
+            or _flat_marked(st, chat_id, ad, "applied_by_user"))
+
+
+def _key_flat_marked(st: dict, chat_id, key: str, field: str) -> bool:
+    marks = _marks_for(st, field, chat_id)
+    if str(key) in marks:
+        return True
+    rows = st.get("listings")
+    row = rows.get(str(key)) if isinstance(rows, dict) else None
+    if not isinstance(row, dict):
+        return False
+    ads = _to_ads([row])
+    return bool(ads) and _flat_marked(st, chat_id, ads[0], field)
+
+
+def _row_flat_marked(st: dict, chat_id, row: dict, field: str) -> bool:
+    if not _marks_for(st, field, chat_id):
+        return False
+    ads = _to_ads([row])
+    return bool(ads) and _flat_marked(st, chat_id, ads[0], field)
+
+
+def _add_flat_mark(marks: dict, key: str, row: dict | None, now: int) -> None:
+    marks[key] = now
+    ads = _to_ads([row]) if isinstance(row, dict) else []
+    if ads:
+        for a in _flat_alias_keys(ads[0]):
+            marks.setdefault(a, now)
+
+
+def _clear_flat_mark(st: dict, marks: dict, key: str, row: dict | None) -> None:
+    """Remove the mark of this flat: its key, its aliases, and any mark on
+    another copy of the same flat."""
+    drop = {key}
+    ads = _to_ads([row]) if isinstance(row, dict) else []
+    ad = ads[0] if ads else None
+    rows = st.get("listings") if isinstance(st.get("listings"), dict) else {}
+    if ad:
+        for a in _flat_alias_keys(ad):
+            if a in marks:
+                drop.add(a)
+        for mk in list(marks):
+            if _is_mark_alias(mk):
+                continue
+            mrow = rows.get(mk)
+            if isinstance(mrow, dict) and _mark_same_row(ad, mrow):
+                drop.add(mk)
+                mads = _to_ads([mrow])
+                if mads:
+                    for a in _flat_alias_keys(mads[0]):
+                        if a in marks:
+                            drop.add(a)
+    for d in drop:
+        marks.pop(d, None)
+
+
+def attach_mark_aliases(st: dict) -> int:
+    """One-time: add flat aliases to marks made before aliases existed."""
+    if int(st.get("mark_aliases") or 0) >= MARK_ALIAS_VERSION:
+        return 0
+    rows = st.get("listings") if isinstance(st.get("listings"), dict) else {}
+    n = 0
+    for field in ("hidden_by_user", "applied_by_user"):
+        for marks in (st.get(field) or {}).values():
+            if not isinstance(marks, dict):
+                continue
+            for k, ts in list(marks.items()):
+                if _is_mark_alias(k):
+                    continue
+                row = rows.get(k)
+                ads = _to_ads([row]) if isinstance(row, dict) else []
+                if not ads:
+                    continue
+                for a in _flat_alias_keys(ads[0]):
+                    if a not in marks:
+                        marks[a] = ts
+                        n += 1
+    st["mark_aliases"] = MARK_ALIAS_VERSION
+    if n:
+        log.info("mark aliases added: %d", n)
+    return n
 
 
 PER_USER_KEYS = {
@@ -2561,7 +2750,7 @@ def _recipients(st: dict, cfg: dict, ad: Ad, pre: bool = False) -> list:
         return [None] if matches(ad, cfg.get("filters") or {}, cfg, pre=pre) else []
     out = []
     for cid in subs:
-        if user_paused(st, cid):
+        if user_paused(st, cid) or _ad_marked(st, cid, ad):
             continue
         ucfg = user_cfg(st, cfg, cid)
         if matches(ad, ucfg.get("filters") or {}, ucfg, pre=pre):
@@ -2575,7 +2764,7 @@ def _near_recipients(st: dict, cfg: dict, ad: Ad,
     subs = list(st.get("subs") or [])
     out: list[tuple[int, str]] = []
     for cid in subs:
-        if user_paused(st, cid):
+        if user_paused(st, cid) or _ad_marked(st, cid, ad):
             continue
         ucfg = user_cfg(st, cfg, cid)
         f = ucfg.get("filters") or {}
@@ -3318,7 +3507,9 @@ async def cmd_status(http, cfg, chat_id: int, st: dict):
             if last else "ещё не было")
     ago = _fmt_age(now - last) + " назад" if last else "—"
     active = _user_catalog(st, cfg, chat_id)
-    my_hidden = len(user_hidden(st, chat_id)) + len(st.get("hidden") or {})
+    my_hidden = (sum(1 for k in user_hidden(st, chat_id)
+                     if not _is_mark_alias(k))
+                 + len(st.get("hidden") or {}))
     nxt = int(st.get("next_cycle_at") or 0)
     if nxt and nxt > now:
         eta = _fmt_age(nxt - now)
@@ -4084,8 +4275,7 @@ async def _handle_callback(http, cfg, st, cb: dict):
         key = data[5:]
         row = (st.get("listings") or {}).get(key)
         if row:
-            now = int(time.time())
-            user_hidden(st, cid)[key] = now
+            _add_flat_mark(user_hidden(st, cid), key, row, int(time.time()))
             toast = "🙈 Скрыто для тебя"
         else:
             toast = "Квартиры уже нет в списке"
@@ -4094,13 +4284,13 @@ async def _handle_callback(http, cfg, st, cb: dict):
         key = data[4:]
         row = (st.get("listings") or {}).get(key)
         applied = user_applied(st, cid)
-        was = key in applied
+        was = _key_flat_marked(st, cid, key, "applied_by_user")
         if row or was:
             if was:
-                applied.pop(key, None)
+                _clear_flat_mark(st, applied, key, row)
                 toast = "↩️ Отметка снята"
             else:
-                applied[key] = int(time.time())
+                _add_flat_mark(applied, key, row, int(time.time()))
                 toast = "✅ Откликнулся"
         else:
             toast = "Квартиры уже нет в списке"
@@ -4368,7 +4558,10 @@ async def one_pass():
     log.info("run start pid=%s budget=%ss", os.getpid(), RUN_BUDGET_SEC)
     cfg = load_config()
     st = load_state()
-    if cleanup_old_duplicates(st):
+    changed = cleanup_old_duplicates(st)
+    if attach_mark_aliases(st):
+        changed = 1
+    if changed:
         save_state(st)
     dl = portals.Deadline(RUN_BUDGET_SEC)
     async with httpx.AsyncClient(follow_redirects=True,
@@ -4399,7 +4592,10 @@ async def loop_mode():
     started = time.time()
     cfg = load_config()
     st = load_state()
-    if cleanup_old_duplicates(st):
+    changed = cleanup_old_duplicates(st)
+    if attach_mark_aliases(st):
+        changed = 1
+    if changed:
         save_state(st)
     poll_interval = max(60, int(cfg.get("poll_interval_sec", 180)))
     log.info("loop start pid=%s max=%ss poll=%ss", os.getpid(),
