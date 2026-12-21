@@ -25,7 +25,7 @@ import sys
 import time
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urljoin, quote_plus, unquote, urlparse
 from zoneinfo import ZoneInfo
@@ -462,6 +462,8 @@ class Ad:
     wbs_special: bool = False
     metro_min: int | None = None
     metro_station: str = ""
+    posted: int | None = None     # unix ts when the listing was published
+    posted_exact: bool = False    # True when the source gave date and time
 
 
 SOURCE_NAMES = {
@@ -505,6 +507,41 @@ def _size_rooms(text: str) -> tuple[float | None, float | None]:
             rooms = rooms if rooms is not None else float(m.group(1))
             size = float(m.group(2).replace(",", "."))
     return size, rooms
+
+
+def _parse_posted(text: str | None, now: int | None = None) -> tuple[int, bool] | None:
+    """German listing date -> (unix ts, time_known), Berlin time.
+    Understands 'Heute, 15:30', 'Gestern, 23:20' and '21.12.2026'."""
+    if not text:
+        return None
+    t = str(text)
+    base = int(now) if now is not None else int(time.time())
+    now_dt = datetime.fromtimestamp(base, BERLIN_TZ)
+    m = re.search(r"\b(heute|gestern),?\s*(\d{1,2}):(\d{2})\b", t, re.I)
+    if m:
+        day = now_dt.date()
+        if m.group(1).lower() == "gestern":
+            day -= timedelta(days=1)
+        try:
+            dt = datetime(day.year, day.month, day.day,
+                          int(m.group(2)), int(m.group(3)), tzinfo=BERLIN_TZ)
+        except ValueError:
+            return None
+        return int(dt.timestamp()), True
+    m = re.search(r"\b(\d{1,2})\.(\d{1,2})\.(\d{2,4})\b"
+                  r"(?:[,\s]+(\d{1,2}):(\d{2}))?", t)
+    if m:
+        day, mon, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if year < 100:
+            year += 2000
+        hh = int(m.group(4)) if m.group(4) is not None else 0
+        mm = int(m.group(5)) if m.group(5) is not None else 0
+        try:
+            dt = datetime(year, mon, day, hh, mm, tzinfo=BERLIN_TZ)
+        except ValueError:
+            return None
+        return int(dt.timestamp()), m.group(4) is not None
+    return None
 
 
 def _district(text: str) -> str | None:
@@ -793,6 +830,14 @@ async def kleinanzeigen(http, cfg, dl, st: dict | None = None) -> list[Ad]:
             body = art.get_text(" ", strip=True)
             size, rooms = _size_rooms(body)
             title = title_el.get_text(" ", strip=True) if title_el else body[:80]
+            date_el = art.select_one(".adlist--item--info--date, "
+                                     ".aditem-main--top--right")
+            posted_s = (date_el.get_text(" ", strip=True)
+                        if date_el is not None else "")
+            if not posted_s:
+                m = re.search(r"\b(?:Heute|Gestern),\s*\d{1,2}:\d{2}\b", body)
+                posted_s = m.group(0) if m else ""
+            pp = _parse_posted(posted_s, now)
             ad = Ad(
                 key=f"ka:{adid}",
                 source="kleinanzeigen",
@@ -807,6 +852,8 @@ async def kleinanzeigen(http, cfg, dl, st: dict | None = None) -> list[Ad]:
                 body=body[:4000],
                 street=portals.extract_street(f"{title} {body[:1500]}"),
                 developer=SOURCE_NAMES["kleinanzeigen"],
+                posted=pp[0] if pp else None,
+                posted_exact=bool(pp[1]) if pp else False,
             )
             ka_stats["cards"] += 1
             reason = _ka_reject_reason(ad)
@@ -1146,6 +1193,7 @@ def _ibw_card(card) -> Ad | None:
         wbs = "required"
     elif not wbs and re.search(r"\bohne\s+wbs\b", txt, re.I):
         wbs = "none"
+    pp = _parse_posted(_ibw_field(txt, "Eingestellt am") or "")
     host = urlparse(link).netloc.lower()
     if host.startswith("www."):
         host = host[4:]
@@ -1168,6 +1216,8 @@ def _ibw_card(card) -> Ad | None:
         wbs=wbs,
         wbs_label=label,
         wbs_special=special,
+        posted=pp[0] if pp else None,
+        posted_exact=bool(pp[1]) if pp else False,
     )
 
 
@@ -1684,14 +1734,25 @@ def developer_of(ad: Ad) -> str:
     return ad.developer or SOURCE_NAMES.get(ad.source) or ad.source or "—"
 
 
-def render(ad: Ad, index: int | None = None, cfg: dict | None = None) -> str:
+def render(ad: Ad, index: int | None = None, cfg: dict | None = None,
+           new: bool = False, posted: int | None = None,
+           posted_exact: bool | None = None) -> str:
     title = ad.title[:160]
     if _priority_of(ad, cfg):
         title = f"⭐ {title}"
+    if new:
+        title = f"🆕 {title}"
     if index is not None:
         title = f"{index}. {title}"
-    lines = [f"<b>{html.escape(title)}</b>",
-             f"🏢 Застройщик: {html.escape(developer_of(ad))}"]
+    lines = [f"<b>{html.escape(title)}</b>"]
+    if new:
+        when = posted if posted is not None else ad.posted
+        exact = (bool(posted_exact) if posted_exact is not None
+                 else bool(ad.posted_exact if posted is None else True))
+        when_txt = _fmt_posted(when, exact)
+        if when_txt:
+            lines.append(f"🕒 Выложена: {when_txt}")
+    lines.append(f"🏢 Застройщик: {html.escape(developer_of(ad))}")
     street = ad.street or portals.extract_street(
         f"{ad.title} {ad.district or ''} {ad.body}")
     soft = False
@@ -1982,7 +2043,8 @@ def _to_ads(rows: list[dict]) -> list[Ad]:
     become None, unknown keys are dropped, so Ad(**row) can never TypeError."""
     fields = ("key", "source", "title", "url", "price", "size", "rooms",
               "district", "body", "street", "developer", "cold", "extras",
-              "wbs", "wbs_label", "wbs_special", "metro_min", "metro_station")
+              "wbs", "wbs_label", "wbs_special", "metro_min", "metro_station",
+              "posted", "posted_exact")
     out = []
     for row in rows:
         kw = {k: row.get(k) for k in fields}
@@ -2000,6 +2062,12 @@ def _to_ads(rows: list[dict]) -> list[Ad]:
         except (TypeError, ValueError):
             kw["metro_min"] = None
         kw["metro_station"] = str(kw.get("metro_station") or "")
+        try:
+            kw["posted"] = (int(kw["posted"])
+                            if kw.get("posted") is not None else None)
+        except (TypeError, ValueError):
+            kw["posted"] = None
+        kw["posted_exact"] = bool(kw.get("posted_exact"))
         if not kw["url"].startswith("http"):
             continue
         if not kw.get("street"):
@@ -2202,22 +2270,92 @@ def _canon_url(url: str) -> str:
     return f"{host}{path}"
 
 
+def _street_key(street: str | None) -> str:
+    raw = (street or "").lower().replace("ß", "ss")
+    raw = re.sub(r"[^a-z0-9 ]", " ", _fold(raw))
+    parts = []
+    for tok in raw.split():
+        parts.append(re.sub(r"str(?:asse)?$", "str", tok))
+    return "".join(parts)
+
+
 def _fp_key(ad: Ad) -> str:
     """Fingerprint to catch the same flat published on different sites with a
     different URL. Does not depend on the source name, so a flat on
     Kleinanzeigen, Immowelt and Ohne-Makler is stored only once."""
     if ad.size is None or ad.price is None or not ad.street:
         return ""
-    raw = (ad.street or "").lower().replace("ß", "ss")
-    raw = re.sub(r"[^a-z0-9 ]", " ", _fold(raw))
-    parts = []
-    for tok in raw.split():
-        parts.append(re.sub(r"str(?:asse)?$", "str", tok))
-    street = "".join(parts)
+    street = _street_key(ad.street)
     if not street:
         return ""
     rooms = round(float(ad.rooms), 1) if ad.rooms else 0
     return f"fp:{street}:{round(float(ad.size), 1)}:{rooms}:{int(ad.price)}"
+
+
+def _url_id_key(url: str) -> str:
+    """Host + last URL path segment when it looks like a listing id, e.g.
+    'howoge.de|1771-12782-22'. inberlinwohnen and the landlord site often
+    share this id for the same flat."""
+    try:
+        p = urlparse(str(url or ""))
+    except ValueError:
+        return ""
+    host = (p.netloc or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    seg = unquote((p.path or "").rstrip("/").rsplit("/", 1)[-1]).lower()
+    seg = re.sub(r"\.(?:html?|php|aspx?)$", "", seg)
+    if not host or len(seg) < 4 or not re.search(r"\d", seg):
+        return ""
+    return f"{host}|{seg}"
+
+
+def _norm_rooms(v) -> float | None:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return round(f, 1) if f > 0 else None
+
+
+def _same_flat_other_source(ad: Ad, cat: dict) -> bool:
+    """True when the catalog already has this flat from another site.
+    inberlinwohnen and landlord portals round size and warm rent a little
+    differently (374 € vs 375 €), so compare with a small tolerance."""
+    url_id = _url_id_key(ad.url)
+    street = _street_key(ad.street)
+    rooms = _norm_rooms(ad.rooms)
+    size = float(ad.size) if ad.size is not None else None
+    price = int(ad.price) if ad.price is not None else None
+    for row in (cat or {}).values():
+        if not isinstance(row, dict) or row.get("removed"):
+            continue
+        if row.get("source") == ad.source:
+            continue
+        if url_id and _url_id_key(str(row.get("url") or "")) == url_id:
+            return True
+        if not street or size is None or price is None:
+            continue
+        if _street_key(str(row.get("street") or "")) != street:
+            continue
+        try:
+            rsize = float(row.get("size"))
+            rprice = int(row.get("price"))
+        except (TypeError, ValueError):
+            continue
+        if abs(rsize - size) > 0.3:
+            continue
+        tol = max(5, int(round(price * 0.01)))
+        if abs(rprice - price) > tol:
+            continue
+        rrooms = _norm_rooms(row.get("rooms"))
+        if rooms is not None and rrooms is not None:
+            if abs(rooms - rrooms) > 0.1:
+                continue
+        elif rooms != rrooms:
+            continue
+        return True
+    return False
 
 
 PER_USER_KEYS = {
@@ -2451,6 +2589,26 @@ def _bump_filter_stat(st: dict, reason: str) -> None:
     fs = st.setdefault("filter_stats", {})
     counts = fs.setdefault("counts", {})
     counts[reason] = int(counts.get(reason) or 0) + 1
+
+
+def _fmt_posted(when: int | None, exact: bool = True) -> str:
+    if not when:
+        return ""
+    try:
+        dt = datetime.fromtimestamp(int(when), BERLIN_TZ)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return ""
+    today = datetime.now(BERLIN_TZ).date()
+    day = dt.date()
+    if day == today:
+        txt = "сегодня"
+    elif day == today - timedelta(days=1):
+        txt = "вчера"
+    else:
+        txt = dt.strftime("%d.%m.%Y")
+    if exact:
+        txt += f" в {dt.strftime('%H:%M')}"
+    return txt
 
 
 def _fmt_age(sec: int) -> str:
@@ -2762,6 +2920,9 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
         if any(k in st["seen"] for k in dup_keys):
             _bump_filter_stat(st, "duplicate")
             continue
+        if _same_flat_other_source(ad, cat):
+            _bump_filter_stat(st, "duplicate")
+            continue
         await _enrich_wbs(http, cfg, st, ad, dl, budget)
         await _enrich_geo(http, cfg, st, ad, dl, geo_budget)
         recs = _recipients(st, cfg, ad)
@@ -2771,6 +2932,8 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
             _bump_filter_stat(st, rsn)
             continue
         now = int(time.time())
+        posted = int(ad.posted) if ad.posted else now
+        posted_exact = bool(ad.posted_exact) if ad.posted else True
         st["seen"][ad.key] = now
         for k in dup_keys:
             st["seen"].setdefault(k, now)
@@ -2783,6 +2946,7 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
             "wbs_label": ad.wbs_label, "wbs_special": bool(ad.wbs_special),
             "metro_min": ad.metro_min, "metro_station": ad.metro_station,
             "ts": now, "added": now,
+            "posted": posted, "posted_exact": posted_exact,
         }
         if len(cat) > MAX_LISTINGS:
             newest = sorted(cat.items(), key=lambda kv: kv[1].get("ts", 0),
@@ -2801,7 +2965,8 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
                 continue
             ucfg = user_cfg(st, cfg, cid)
             prio = _priority_of(ad, ucfg)
-            text = render(ad, cfg=ucfg)
+            text = render(ad, cfg=ucfg, new=True, posted=posted,
+                          posted_exact=posted_exact)
             if prio:
                 if prio_sent >= MAX_PRIORITY_PUSH_PER_RUN:
                     _queue_message(st, cid, text, ad.key, "new", True)
@@ -2819,7 +2984,8 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
         for cid, reason in nrecs:
             ucfg = user_cfg(st, cfg, cid)
             text = ("🔎 <b>Почти подходит</b>\n" + html.escape(reason) + "\n\n"
-                    + render(ad, cfg=ucfg))
+                    + render(ad, cfg=ucfg, new=True, posted=posted,
+                             posted_exact=posted_exact))
             if pushed >= MAX_PUSH_PER_RUN:
                 _queue_message(st, cid, text, ad.key, "near", False)
                 cap_hit = True
