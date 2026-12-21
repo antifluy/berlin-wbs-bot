@@ -32,11 +32,11 @@ jobs:
           cat .apply27/f* | base64 -d > /tmp/patch.diff.gz
           echo "e831dee55044e938c049a74e6ef58358b7a552197de36955db4e1e63b5b24378  /tmp/patch.diff.gz" | sha256sum -c -
           gunzip -c /tmp/patch.diff.gz > /tmp/patch.diff
-          git apply --whitespace=nowarn /tmp/patch.diff
+          git apply --exclude=.github/workflows/tests.yml --whitespace=nowarn /tmp/patch.diff
           python3 -m py_compile flatbot.py portals.py watchdog.py
           pip install -q httpx beautifulsoup4
           BOT_TOKEN="1:test" python3 -m unittest discover -s tests -v
-          git add flatbot.py README.md tests/test_flatbot.py .github/workflows/tests.yml
+          git add flatbot.py README.md tests/test_flatbot.py
           git commit -m "Add letter button, keyword filters, live-link checks and CI tests"
           for i in 1 2 3 4 5; do
             if git pull --rebase --autostash -q origin main && git push -q origin HEAD:main; then
