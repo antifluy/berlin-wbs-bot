@@ -67,6 +67,24 @@ OUTBOX_DRAIN_MAX = 25
 SOURCE_MISS_LIMIT = {"inberlinwohnen": 2, "kleinanzeigen": 3, "immowelt": 3,
                      "ohne_makler": 3, "wggesucht": 3, "immoscout": 3}
 IBW_FULL_SCAN_PERIOD = 2 * 3600
+ALIVE_TIMEOUT = 6.0
+ALIVE_PERIOD_PRIO = 20 * 60
+ALIVE_CHECK_MAX = 8
+# Folded (ascii, lowercase) phrases that mean the listing page is gone.
+ALIVE_GONE_MARKERS = (
+    "anzeige ist nicht mehr verfugbar",
+    "anzeige wurde geloscht",
+    "anzeige nicht gefunden",
+    "anzeige ist leider nicht mehr",
+    "diese anzeige ist nicht mehr",
+    "inserat ist nicht mehr verfugbar",
+    "inserat nicht mehr verfugbar",
+    "wohnung ist nicht mehr verfugbar",
+    "wohnung nicht mehr verfugbar",
+    "objekt nicht mehr verfugbar",
+    "angebot ist nicht mehr verfugbar",
+    "nicht mehr online",
+)
 
 DEFAULTS = {
     "bot_token": "",
@@ -145,13 +163,14 @@ HELP = (
     "/set filters.max_rent_warm 650 — поменять значение (только у тебя)\n"
     "/set filters.districts Mitte,Kreuzberg — районы (пусто = весь Берлин)\n"
     "/set filters.exclude_keywords WG-Zimmer,Tauschwohnung\n"
+    "/set filters.require_keywords Balkon,Aufzug — обязательные слова (любое из них)\n"
     "/sources — какие источники включены\n"
     "/portals — площадки застройщиков и их статус\n"
     "/portal degewo off — включить/выключить площадку (только владелец)\n"
     "/portal degewo reset — забыть запомненный URL площадки (только владелец)\n"
     "Напоминание: нажми «✅ Откликнулся» под квартирой — напоминать не буду.\n"
     "/now — прогнать проверку сразу\n"
-    "/list — список найденных квартир (кнопки «Скрыть» и «Ещё»)\n"
+    "/list — список найденных квартир (кнопки «Скрыть», «Откликнулся», «Письмо» и «Ещё»)\n"
     "/list 25 — показать больше квартир из списка\n"
     "/wbs — требования WBS 100 и лимиты Jobcenter\n"
     "/limit — лимиты Jobcenter и текущий порог цены\n"
@@ -160,7 +179,7 @@ HELP = (
     "/status — что делает бот и статус всех источников\n"
     "/menu — меню: мой поиск и критерии\n"
     "Меню — в синей кнопке «Меню» рядом с полем ввода: «🏠 Мой поиск», «⚙️ Фильтры», «📋 Список квартир», «📝 Письмо», «📊 Статус», «❓ Помощь»\n"
-    "⚙️ Фильтры — меню: цена, площадь, комнаты, районы, метро, WBS\n"
+    "⚙️ Фильтры — меню: цена, площадь, комнаты, районы, метро, WBS, слова\n"
     "⭐ Приоритетные районы — кнопки с названиями в «⚙️ Фильтры → ⭐ Приоритетные районы»\n"
     "/set filters.max_walk_min_to_metro 10 — отсев дальше N минут пешком до метро\n"
     "/set filters.priority_districts Mitte,Pankow — приоритетные районы (⭐ и быстрый пинг)\n"
@@ -1806,7 +1825,7 @@ def _page_keyboard(keys: list[str], next_offset: int | None = None,
                    chat_id=None, st: dict | None = None) -> dict | None:
     rows: list[list[dict]] = []
     for i, key in enumerate(keys):
-        if not key or len("hide|" + str(key)) > 64:
+        if not key or len("letter|" + str(key)) > 64:
             continue
         suffix = f" {i + 1}" if len(keys) > 1 else ""
         done = (_key_flat_marked(st, chat_id, key, "applied_by_user")
@@ -1816,6 +1835,7 @@ def _page_keyboard(keys: list[str], next_offset: int | None = None,
             {"text": (f"✅ Отправлено{suffix}" if done
                       else f"✅ Откликнулся{suffix}"),
              "callback_data": "app|" + str(key)},
+            {"text": f"✉️ Письмо{suffix}", "callback_data": "letter|" + str(key)},
         ])
     if next_offset is not None:
         rows.append([{"text": "Ещё ➡️", "callback_data": f"more|{next_offset}"}])
@@ -2805,6 +2825,41 @@ _PRIVATE_SOURCES = {"kleinanzeigen", "immowelt", "ohne_makler",
                     "wggesucht", "immoscout"}
 
 
+async def _url_alive(http, obj, dl=None) -> bool | None:
+    """Open the listing page and check that it is still online.
+    True = alive, False = gone for sure (404/410 or a 'not available' page),
+    None = could not check (bot wall, timeout, server error)."""
+    if http is None:
+        return None
+    if isinstance(obj, dict):
+        url = str(obj.get("url") or "")
+    elif isinstance(obj, Ad):
+        url = obj.url
+    else:
+        url = str(obj or "")
+    if not url.startswith("http"):
+        return None
+    if dl is not None and dl.expired():
+        return None
+    try:
+        r = await http.get(url, headers=BASE_HEADERS,
+                           timeout=httpx.Timeout(ALIVE_TIMEOUT))
+    except Exception:
+        return None
+    if r.status_code in (404, 410):
+        return False
+    if r.status_code != 200:
+        return None
+    try:
+        text = _fold(r.text[:80000])
+    except Exception:
+        return None
+    for marker in ALIVE_GONE_MARKERS:
+        if marker in text:
+            return False
+    return True
+
+
 def _is_developer_ad(obj) -> bool:
     """State-owned landlords and their portals (inberlinwohnen, HOWOGE,
     degewo, Gewobag, GESOBAU, WBM, Stadt und Land, Berlinovo)."""
@@ -3051,8 +3106,14 @@ async def _mark_source_missing(http, cfg, st, name, ads, pushed, dl,
     # Private search pages shift fast, so drop their stale rows silently.
     if name != "inberlinwohnen":
         return pushed
+    return await _notify_removed(http, cfg, st, gone_rows, pushed, dl)
+
+
+async def _notify_removed(http, cfg, st, rows, pushed, dl) -> int:
+    """Tell subscribers (skipping hidden/applied ones) that these flats are
+    gone from the site."""
     notified = 0
-    for row in gone_rows:
+    for row in rows:
         if notified >= REMOVE_PUSH_LIMIT or pushed >= MAX_PUSH_PER_RUN or dl.expired():
             break
         a = _to_ads([row])
@@ -3069,6 +3130,42 @@ async def _mark_source_missing(http, cfg, st, name, ads, pushed, dl,
                                    prio=False, dl=dl):
                 await asyncio.sleep(0.3)
     return pushed
+
+
+async def _check_priority_alive(http, cfg, st, pushed, dl) -> int:
+    """Re-check listings in priority districts every ALIVE_PERIOD_PRIO seconds.
+    A flat whose page is gone is marked removed and subscribers get
+    «Снята с сайта» instead of keeping a dead link in /list."""
+    cat = st.get("listings") or {}
+    now = int(time.time())
+    cand: list[tuple[int, str, dict]] = []
+    for key, row in cat.items():
+        if not isinstance(row, dict) or row.get("removed"):
+            continue
+        if not _any_priority(st, cfg, row):
+            continue
+        last = int(row.get("alive_ts") or row.get("added") or row.get("ts") or 0)
+        if last and now - last < ALIVE_PERIOD_PRIO:
+            continue
+        cand.append((last, key, row))
+    if not cand or dl.expired():
+        return pushed
+    cand.sort(key=lambda t: t[0])
+    gone_rows: list[dict] = []
+    for last, key, row in cand[:ALIVE_CHECK_MAX]:
+        if dl.expired():
+            break
+        res = await _url_alive(http, row, dl)
+        row["alive_ts"] = now
+        if res is False:
+            row["removed"] = now
+            row["alive_ts"] = 0
+            gone_rows.append(row)
+    if not gone_rows:
+        return pushed
+    log.info("priority alive check: %d listing(s) removed", len(gone_rows))
+    _bump_day(st, "removed", len(gone_rows))
+    return await _notify_removed(http, cfg, st, gone_rows, pushed, dl)
 
 
 async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
@@ -3181,6 +3278,9 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
         now = int(time.time())
         posted = int(ad.posted) if ad.posted else now
         posted_exact = bool(ad.posted_exact) if ad.posted else True
+        alive = True
+        if not silent and (recs or nrecs) and ad.source in _PRIVATE_SOURCES:
+            alive = await _url_alive(http, ad, dl)
         st["seen"][ad.key] = now
         for k in dup_keys:
             st["seen"].setdefault(k, now)
@@ -3194,7 +3294,15 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
             "metro_min": ad.metro_min, "metro_station": ad.metro_station,
             "ts": now, "added": now,
             "posted": posted, "posted_exact": posted_exact,
+            "alive_ts": now,
         }
+        if alive is False:
+            cat[ad.key]["removed"] = now
+            cat[ad.key]["alive_ts"] = 0
+            _bump_day(st, "removed", 1)
+            _bump_filter_stat(st, "gone")
+            log.info("listing already gone, skipped: %s", ad.url)
+            continue
         if len(cat) > MAX_LISTINGS:
             newest = sorted(cat.items(), key=lambda kv: kv[1].get("ts", 0),
                             reverse=True)[:MAX_LISTINGS]
@@ -3368,6 +3476,11 @@ async def run_cycle(http, cfg, st, dl) -> int:
     if st.get("ibw_full_scan") and not st.get("ibw_digest_sent"):
         n = await send_digest(http, cfg, st)
         log.info("first-scan digest: %d message(s)", n)
+
+    try:
+        pushed = await _check_priority_alive(http, cfg, st, pushed, dl)
+    except Exception:
+        log.exception("priority alive check failed")
 
     enabled = portals.enabled_names()
     if enabled and not dl.expired():
@@ -3573,8 +3686,6 @@ async def cmd_status(http, cfg, chat_id: int, st: dict):
 
 
 async def cmd_apply(http, cfg, chat_id: int, st: dict, rest: str):
-    h = max(1, int(cfg.get("household_size") or 1))
-    level = int(cfg.get("wbs_level") or 100)
     ad = None
     raw = rest.strip()
     if raw:
@@ -3590,6 +3701,14 @@ async def cmd_apply(http, cfg, chat_id: int, st: dict, rest: str):
             await send(http, cfg, chat_id,
                        f"Нет квартиры №{n}. Посмотри /list и возьми номер оттуда.")
             return
+    await _send_apply_letter(http, cfg, chat_id, ad)
+
+
+async def _send_apply_letter(http, cfg, chat_id: int, ad: Ad | None = None):
+    """Send the German application letter and document checklist for one flat
+    (or the generic template when ad is None)."""
+    h = max(1, int(cfg.get("household_size") or 1))
+    level = int(cfg.get("wbs_level") or 100)
     if h == 1:
         who = f"Ich bin 1 Person und habe einen Wohnberechtigungsschein (WBS {level})."
     else:
@@ -3733,6 +3852,54 @@ def _opt_rows(opts, cur, alias: str, suffix: str = "") -> list:
     return rows
 
 
+DEFAULT_EXCLUDE_KEYWORDS = tuple(DEFAULTS["filters"]["exclude_keywords"])
+
+
+def _keyword_lists(cfg: dict) -> tuple[list[str], list[str]]:
+    f = cfg.get("filters") or {}
+    req = [str(k).strip() for k in (f.get("require_keywords") or [])
+           if str(k).strip()]
+    exc = [str(k).strip() for k in (f.get("exclude_keywords") or [])
+           if str(k).strip()]
+    return req, exc
+
+
+def _custom_stop_words(exc: list[str]) -> list[str]:
+    defaults = {_fold(w) for w in DEFAULT_EXCLUDE_KEYWORDS}
+    return [w for w in exc if _fold(w) not in defaults]
+
+
+def _parse_keywords(raw: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[,;\n]+", raw or ""):
+        word = re.sub(r"\s+", " ", part).strip(" .;,")
+        if not word or len(word) > 40:
+            continue
+        fw = _fold(word)
+        if not fw or fw in seen:
+            continue
+        seen.add(fw)
+        out.append(word)
+        if len(out) >= 20:
+            break
+    return out
+
+
+def _save_keywords(ucfg: dict, raw: str, kind: str) -> tuple[list[str], list[str]]:
+    """Add words from raw to the user's list. Returns (all words, new words)."""
+    key = "require_keywords" if kind == "require" else "exclude_keywords"
+    f = ucfg.setdefault("filters", {})
+    cur = [str(x).strip() for x in (f.get(key) or []) if str(x).strip()]
+    have = {_fold(x) for x in cur}
+    new = [w for w in _parse_keywords(raw) if _fold(w) not in have]
+    if len(cur) + len(new) > 60:
+        new = new[:max(0, 60 - len(cur))]
+    res = cur + new
+    f[key] = res
+    return res, new
+
+
 def _filter_lines(cfg: dict) -> list[str]:
     f = cfg.get("filters") or {}
     price = f.get("max_rent_warm") or 0
@@ -3791,6 +3958,18 @@ def _filter_lines(cfg: dict) -> list[str]:
         (f"⏰ Напоминание об отклике: через {remind} ч" if remind > 0
          else "⏰ Напоминание об отклике: выключено"),
     ]
+    req, exc = _keyword_lists(cfg)
+    custom_stop = _custom_stop_words(exc)
+    word_bits = []
+    if req:
+        word_bits.append("обязательно: " + ", ".join(req[:6])
+                         + (" …" if len(req) > 6 else ""))
+    if custom_stop:
+        word_bits.append("стоп: " + ", ".join(custom_stop[:6])
+                         + (" …" if len(custom_stop) > 6 else ""))
+    words_txt = (" · ".join(word_bits) if word_bits
+                 else "не заданы (только стандартные стоп-слова)")
+    lines.append(f"🔤 Слова: {html.escape(words_txt)}")
     return lines
 
 
@@ -3928,6 +4107,52 @@ def _prio_menu(cfg: dict):
     return text, _kb(rows)
 
 
+def _words_menu(cfg: dict):
+    req, exc = _keyword_lists(cfg)
+    defaults = {_fold(w) for w in DEFAULT_EXCLUDE_KEYWORDS}
+    rows: list = []
+    pair: list = []
+    for i, w in enumerate(req):
+        pair.append(_btn(f"❌ {w[:24]}", f"f|kwdel|req|{i}"))
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    for i, w in enumerate(exc):
+        if _fold(w) in defaults:
+            continue
+        pair.append(_btn(f"❌ {w[:24]}", f"f|kwdel|exc|{i}"))
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+    custom = _custom_stop_words(exc)
+    rows.append([_btn("➕ Обязательное слово", "f|kwadd|req")])
+    rows.append([_btn("🚫 Стоп-слово", "f|kwadd|exc")])
+    if custom:
+        rows.append([_btn("🧹 Убрать свои стоп-слова", "f|kwreset")])
+    if req:
+        rows.append([_btn("🧹 Очистить обязательные", "f|kwclear")])
+    rows.append([_btn("🔙 Назад", "f|filters"), _btn("🏠 Мой поиск", "f|home")])
+    req_txt = ", ".join(req) if req else "не заданы"
+    custom_txt = ", ".join(custom) if custom else "только стандартные"
+    lines = [
+        "🔤 <b>Слова в объявлении</b>",
+        "",
+        f"✅ Обязательные: {html.escape(req_txt)}",
+        "Квартира придёт, только если в тексте есть хотя бы одно из них.",
+        "",
+        f"🚫 Стоп-слова: {html.escape(custom_txt)}",
+        f"Стандартных стоп-слов: {len(DEFAULT_EXCLUDE_KEYWORDS)} "
+        "(WG, обмен, субаренда, студенты, 50+ и др.).",
+        "Если в тексте есть стоп-слово, квартира не приходит.",
+        "",
+        "«➕» — добавить слово: бот попросит написать его сообщением.",
+        "«❌» — убрать слово. Регистр и умлауты не важны.",
+    ]
+    return "\n".join(lines), _kb(rows)
+
+
 def _filters_menu(cfg: dict):
     text = ("⚙️ <b>Критерии поиска</b>\n\n" + "\n".join(_filter_lines(cfg))
             + "\n\nНовое значение сохраняется сразу и работает со следующего прогона "
@@ -3938,6 +4163,7 @@ def _filters_menu(cfg: dict):
         [_btn("🚪 Комнаты", "f|rooms"), _btn("🗺 Районы", "f|dist")],
         [_btn("🚇 До метро", "f|metro"), _btn("🏛 Jobcenter", "f|chance")],
         [_btn("⭐ Приоритетные районы", "f|prio")],
+        [_btn("🔤 Слова в объявлении", "f|words")],
         [_btn("🔎 Почти подходит", "f|near"), _btn("⏰ Напоминания", "f|remind")],
         [_btn("👤 Профиль (чел., WBS)", "f|profile")],
         [_btn("🏠 Мой поиск", "f|home")],
@@ -4085,6 +4311,7 @@ def _profile_wbs_menu(cfg: dict):
 
 MENU_BUILDERS = {
     "price": _price_menu,
+    "words": _words_menu,
     "size": _size_menu,
     "sizemin": _smin_menu,
     "sizemax": _smax_menu,
@@ -4230,6 +4457,49 @@ async def _handle_filter_cb(http, cfg, st, cid: int, data: str, cb: dict):
         text, kb = _prio_menu(ucfg)
         await _show_menu(http, ucfg, cid, text, kb, mid)
         return
+    if action == "kwadd" and len(parts) >= 3:
+        kind = "require" if parts[2] == "req" else "exclude"
+        node = st.setdefault("users", {}).setdefault(str(cid), {})
+        node["await_kw"] = {"kind": kind, "ts": int(time.time())}
+        title = "обязательные слова" if kind == "require" else "стоп-слова"
+        note = ("Квартира придёт, если в тексте есть хотя бы одно из этих слов."
+                if kind == "require" else
+                "Квартира не придёт, если в тексте есть любое из этих слов.")
+        text = (f"🔤 <b>Добавить {title}</b>\n\n"
+                "Напиши слово или несколько слов через запятую.\n"
+                f"{note}\n\nНапример: Balkon, Aufzug, Einbauküche")
+        kb = _kb([[_btn("❌ Отмена", "f|kwcancel")]])
+        await _show_menu(http, ucfg, cid, text, kb, mid)
+        return
+    if action == "kwcancel":
+        st.setdefault("users", {}).setdefault(str(cid), {}).pop("await_kw", None)
+        text, kb = _words_menu(ucfg)
+        await _show_menu(http, ucfg, cid, text, kb, mid)
+        return
+    if action == "kwdel" and len(parts) >= 4:
+        kind, idx = parts[2], parts[3]
+        key = "filters.require_keywords" if kind == "req" else "filters.exclude_keywords"
+        cur = [str(x) for x in (f.get(key.split(".", 1)[1]) or [])
+               if str(x).strip()]
+        try:
+            cur.pop(int(idx))
+        except (ValueError, IndexError):
+            pass
+        save_user_value(st, cid, ucfg, key, cur)
+        text, kb = _words_menu(ucfg)
+        await _show_menu(http, ucfg, cid, text, kb, mid)
+        return
+    if action == "kwreset":
+        save_user_value(st, cid, ucfg, "filters.exclude_keywords",
+                        list(DEFAULT_EXCLUDE_KEYWORDS))
+        text, kb = _words_menu(ucfg)
+        await _show_menu(http, ucfg, cid, text, kb, mid)
+        return
+    if action == "kwclear":
+        save_user_value(st, cid, ucfg, "filters.require_keywords", [])
+        text, kb = _words_menu(ucfg)
+        await _show_menu(http, ucfg, cid, text, kb, mid)
+        return
     builder = MENU_BUILDERS.get(action)
     if builder:
         text, kb = builder(ucfg)
@@ -4269,6 +4539,31 @@ async def _handle_callback(http, cfg, st, cb: dict):
             pass
         await _handle_filter_cb(http, cfg, st, cid, data, cb)
         return
+    if data.startswith("letter|"):
+        key = data[7:]
+        row = (st.get("listings") or {}).get(key)
+        ad = None
+        if isinstance(row, dict) and not row.get("removed"):
+            ads = _to_ads([row])
+            ad = ads[0] if ads else None
+        if ad is None:
+            try:
+                await tg_call(http, cfg["bot_token"], "answerCallbackQuery",
+                              callback_query_id=cb.get("id"),
+                              text="Квартиры уже нет в списке")
+            except Exception:
+                pass
+            return
+        try:
+            await tg_call(http, cfg["bot_token"], "answerCallbackQuery",
+                          callback_query_id=cb.get("id"), text="✉️ Письмо готово")
+        except Exception:
+            pass
+        try:
+            await _send_apply_letter(http, user_cfg(st, cfg, cid), cid, ad)
+        except Exception:
+            log.exception("letter send failed")
+        return
     toast = ""
     edit_msg = None
     if data.startswith("hide|"):
@@ -4285,12 +4580,25 @@ async def _handle_callback(http, cfg, st, cb: dict):
         row = (st.get("listings") or {}).get(key)
         applied = user_applied(st, cid)
         was = _key_flat_marked(st, cid, key, "applied_by_user")
-        if row or was:
+        gone = bool(isinstance(row, dict) and row.get("removed"))
+        if isinstance(row, dict) and not was and not gone:
+            alive = await _url_alive(http, row)
+            if alive is False:
+                gone = True
+                row["removed"] = int(time.time())
+                row["alive_ts"] = 0
+                _bump_day(st, "removed", 1)
+                log.info("listing gone on apply click: %s", row.get("url"))
+        if gone:
+            toast = "🔴 Объявление уже снято с сайта"
+        elif row or was:
             if was:
                 _clear_flat_mark(st, applied, key, row)
                 toast = "↩️ Отметка снята"
             else:
                 _add_flat_mark(applied, key, row, int(time.time()))
+                if isinstance(row, dict):
+                    row["alive_ts"] = int(time.time())
                 toast = "✅ Откликнулся"
         else:
             toast = "Квартиры уже нет в списке"
@@ -4364,8 +4672,31 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
     if text == BTN_HELP:
         await send(http, ucfg, chat_id, HELP)
         return False
+    pend = user.get("await_kw") if isinstance(user, dict) else None
+    if isinstance(pend, dict) and text and not text.startswith("/"):
+        user.pop("await_kw", None)
+        if int(time.time()) - int(pend.get("ts") or 0) <= 900:
+            kind = pend.get("kind")
+            if kind in ("require", "exclude"):
+                if re.fullmatch(r"(отмена|cancel|-|нет)", text.strip(), flags=re.I):
+                    t, kb = _words_menu(ucfg)
+                    await _show_menu(http, ucfg, chat_id, t, kb)
+                    return False
+                key = ("filters.require_keywords" if kind == "require"
+                       else "filters.exclude_keywords")
+                all_words, new = _save_keywords(ucfg, text, kind)
+                save_user_value(st, chat_id, ucfg, key, all_words)
+                if new:
+                    note = ("✅ Добавлено: " + ", ".join(new[:8])
+                            + (f" и ещё {len(new) - 8}" if len(new) > 8 else ""))
+                else:
+                    note = "Такие слова уже есть."
+                t, kb = _words_menu(ucfg)
+                await _show_menu(http, ucfg, chat_id, note + "\n\n" + t, kb)
+                return False
     if not text.startswith("/"):
         return False
+    user.pop("await_kw", None)
     cmd, _, rest = text.partition(" ")
     cmd = cmd.split("@")[0].lower()
     force = False
@@ -4496,7 +4827,8 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
                       ("size", "площадь"), ("rooms", "комнаты"), ("wg", "WG"),
                       ("keyword", "стоп-слова"), ("district", "район"),
                       ("metro", "метро"), ("wbs", "WBS"),
-                      ("jobcenter", "шанс Jobcenter"), ("duplicate", "дубли"))
+                      ("jobcenter", "шанс Jobcenter"), ("duplicate", "дубли"),
+                      ("gone", "уже снято с сайта"))
         flt_rej = [f"{label} {int(counts.get(k) or 0)}"
                    for k, label in flt_labels if int(counts.get(k) or 0)]
         flt_txt = "Фильтры (последний цикл): " + (
