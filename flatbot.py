@@ -4994,11 +4994,12 @@ async def loop_mode():
                 dirty = True
             if dirty:
                 save_state(st)
-    if cycle_task is not None:
-        try:
-            await asyncio.wait_for(cycle_task, timeout=90)
-        except Exception:
-            log.warning("cycle cut at loop end")
+        # Let a running cycle finish while the HTTP client is still open.
+        if cycle_task is not None:
+            try:
+                await asyncio.wait_for(cycle_task, timeout=90)
+            except Exception:
+                log.warning("cycle cut at loop end")
     save_state(st)
     log.info("loop end after %.0fs", time.time() - started)
 
