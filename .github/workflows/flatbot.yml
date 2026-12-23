@@ -45,22 +45,38 @@ jobs:
         run: |
           git config user.name "flatbot"
           git config user.email "flatbot@users.noreply.github.com"
+          # A run queued behind the previous one keeps the old head commit.
+          # Take the freshest branch before starting, otherwise the bot works
+          # on old state and its state pushes conflict with newer commits.
+          git fetch -q origin "${GITHUB_REF_NAME}" || true
+          git reset --hard -q "origin/${GITHUB_REF_NAME}" || true
+          snapshot() {
+            # Save the bot's files, move the branch to origin, put the saved
+            # files on top and push. Unlike rebase this never conflicts on
+            # state.json, so snapshots cannot be lost.
+            for f in state.json state.backup.json config.json portals.json; do
+              if [ -f "$f" ]; then cp "$f" "/tmp/snap_$f"; fi
+            done
+            for i in 1 2 3; do
+              git fetch -q origin "${GITHUB_REF_NAME}" || true
+              git reset --hard -q "origin/${GITHUB_REF_NAME}" || true
+              for f in state.json state.backup.json config.json portals.json; do
+                if [ -f "/tmp/snap_$f" ]; then cp "/tmp/snap_$f" "$f"; fi
+              done
+              git add -A state.json state.backup.json config.json portals.json 2>/dev/null || true
+              if git diff --cached --quiet; then return 0; fi
+              git commit -q -m "$1" || true
+              if git push -q; then return 0; fi
+              sleep 3
+            done
+            return 1
+          }
           python flatbot.py --loop &
           BOT_PID=$!
           while kill -0 "$BOT_PID" 2>/dev/null; do
             sleep 120
             kill -0 "$BOT_PID" 2>/dev/null || break
-            git add -A state.json state.backup.json config.json portals.json 2>/dev/null || true
-            if ! git diff --cached --quiet; then
-              git commit -q -m "state snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
-              for i in 1 2 3; do
-                if git pull --rebase --autostash -q origin "${GITHUB_REF_NAME}" && git push -q; then
-                  break
-                fi
-                git rebase --abort 2>/dev/null || true
-                sleep 3
-              done
-            fi
+            snapshot "state snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)" || echo "snapshot push failed"
           done
           wait "$BOT_PID"
 
@@ -76,17 +92,25 @@ jobs:
         run: |
           git config user.name "flatbot"
           git config user.email "flatbot@users.noreply.github.com"
-          git add -A state.json state.backup.json config.json portals.json 2>/dev/null || true
-          if ! git diff --cached --quiet; then
-            git commit -m "state $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          else
-            echo "no state changes"
+          snapshot() {
+            for f in state.json state.backup.json config.json portals.json; do
+              if [ -f "$f" ]; then cp "$f" "/tmp/snap_$f"; fi
+            done
+            for i in 1 2 3; do
+              git fetch -q origin "${GITHUB_REF_NAME}" || true
+              git reset --hard -q "origin/${GITHUB_REF_NAME}" || true
+              for f in state.json state.backup.json config.json portals.json; do
+                if [ -f "/tmp/snap_$f" ]; then cp "/tmp/snap_$f" "$f"; fi
+              done
+              git add -A state.json state.backup.json config.json portals.json 2>/dev/null || true
+              if git diff --cached --quiet; then return 0; fi
+              git commit -q -m "$1" || true
+              if git push -q; then return 0; fi
+              sleep 3
+            done
+            return 1
+          }
+          if ! snapshot "state $(date -u +%Y-%m-%dT%H:%M:%SZ)"; then
+            echo "push failed after 3 attempts" >&2
+            exit 1
           fi
-          for i in 1 2 3; do
-            if git pull --rebase --autostash origin "${GITHUB_REF_NAME}" && git push; then
-              exit 0
-            fi
-            git rebase --abort 2>/dev/null || true
-            sleep 3
-          done
-          echo "push failed after 3 attempts" >&2
