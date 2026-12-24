@@ -407,6 +407,50 @@ def prune_portal_state(st: dict) -> None:
                         node.pop(k, None)
 
 
+def _row_seen_keys(row) -> set[str]:
+    """Keys that a catalog row and its duplicate checks put into seen."""
+    out: set[str] = set()
+    if not isinstance(row, dict):
+        return out
+    if row.get("key"):
+        out.add(str(row["key"]))
+    url = str(row.get("url") or "")
+    if url:
+        out.add("u:" + _canon_url(url))
+    ads = _to_ads([row])
+    if ads:
+        fp = _fp_key(ads[0])
+        if fp:
+            out.add(fp)
+    return out
+
+
+def _trim_catalog(st: dict) -> None:
+    """Keep the catalog within MAX_LISTINGS: removed rows go first, then the
+    oldest ones. Forget seen keys of dropped rows, so a flat that is still on
+    its site is checked again and returns to the catalog instead of being
+    ignored forever."""
+    cat = st.get("listings")
+    if not isinstance(cat, dict) or len(cat) <= MAX_LISTINGS:
+        return
+    def rank(kv):
+        row = kv[1] if isinstance(kv[1], dict) else {}
+        return (0 if row.get("removed") else 1, int(row.get("ts") or 0))
+    keep = dict(sorted(cat.items(), key=rank, reverse=True)[:MAX_LISTINGS])
+    dropped = [row for key, row in cat.items() if key not in keep]
+    st["listings"] = keep
+    seen = st.get("seen")
+    if not isinstance(seen, dict):
+        return
+    used: set[str] = set()
+    for row in keep.values():
+        used.update(_row_seen_keys(row))
+    for row in dropped:
+        for key in _row_seen_keys(row):
+            if key not in used:
+                seen.pop(key, None)
+
+
 def save_state(st: dict):
     prune_portal_state(st)
     cutoff = int(time.time()) - STATE_KEEP_DAYS * 86400
@@ -415,14 +459,7 @@ def save_state(st: dict):
         newest = sorted(seen.items(), key=lambda kv: kv[1], reverse=True)[:MAX_SEEN]
         seen = dict(newest)
     st["seen"] = seen
-    listings = st.get("listings")
-    if isinstance(listings, dict):
-        listings = dict(listings)
-        if len(listings) > MAX_LISTINGS:
-            newest = sorted(listings.items(),
-                            key=lambda kv: (kv[1] or {}).get("ts", 0),
-                            reverse=True)
-            st["listings"] = dict(newest[:MAX_LISTINGS])
+    _trim_catalog(st)
     gc = st.get("geo_cache")
     if isinstance(gc, dict):
         gcut = int(time.time()) - GEO_KEEP_DAYS * 86400
@@ -3176,6 +3213,10 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
     geo_budget = geo_budget if geo_budget is not None else [20 if first else 6]
     silent = first and cfg.get("silent_first_run", True)
     for ad in ads:
+        if ad.key in st["seen"] and not isinstance(cat.get(ad.key), dict):
+            # The catalog row is gone (trimmed or deduplicated): forget the
+            # stale seen key and check the ad again.
+            st["seen"].pop(ad.key, None)
         if ad.key in st["seen"]:
             existing = cat.get(ad.key)
             if isinstance(existing, dict) and existing.get("removed"):
@@ -3304,9 +3345,7 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
             log.info("listing already gone, skipped: %s", ad.url)
             continue
         if len(cat) > MAX_LISTINGS:
-            newest = sorted(cat.items(), key=lambda kv: kv[1].get("ts", 0),
-                            reverse=True)[:MAX_LISTINGS]
-            st["listings"] = dict(newest)
+            _trim_catalog(st)
             cat = st["listings"]
         _bump_day(st, "new")
         if nrecs:
