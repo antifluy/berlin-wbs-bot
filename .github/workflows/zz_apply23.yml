@@ -29,9 +29,8 @@ jobs:
           set -euo pipefail
           git config user.name "flatbot"
           git config user.email "flatbot@users.noreply.github.com"
-          base64 -d .apply23/p0 > /tmp/patch.diff.gz
-          echo "606aac907cae64af3aecd04d460f465a0aa73df1bd56577c1323490426418f4a  /tmp/patch.diff.gz" | sha256sum -c -
-          gunzip -c /tmp/patch.diff.gz > /tmp/patch.diff
+          echo "606aac907cae64af3aecd04d460f465a0aa73df1bd56577c1323490426418f4a  .apply23/p0" | sha256sum -c -
+          gunzip -c .apply23/p0 > /tmp/patch.diff
           git apply --whitespace=nowarn /tmp/patch.diff
           python3 -m py_compile flatbot.py portals.py tests/test_flatbot.py
           pip install -q "httpx>=0.27,<1.0" "beautifulsoup4>=4.12"
