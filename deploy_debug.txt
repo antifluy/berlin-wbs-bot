@@ -1,0 +1,13 @@
+curl page:
+http=200 size=2954 url=https://tmpfiles.org/wOATxUpg767g/payload9.xz
+links:
+https://tmpfiles.org/dl/1798413702.9c183551c725c10f/wOATxUpg767g/payload9.xz
+direct:
+http=200 size=45120
+-rw-r--r-- 1 runner runner 45120 Dec 27 23:16 /home/runner/work/_temp/payload.xz
+/home/runner/work/_temp/payload.xz: XZ compressed data, checksum CRC64
+M-}7zXZ^@^@^DM-fM-VM-4F^B^@!^A^\^@^@^@^PM-OXM-L^AM-0^CM-}7zXZ^@^@^DM-fM-VM-4F^B^@!^A^V^@^@^@t/M-eM-#M-cM-?M-^?M-/M-A]^@)^QD'^MM-^O~M-}M-^Pz9M-vM-^S(/\
+^Z^[M-^HM-t)^_M-%'UM-OM-#M-dM-^vM-]M-4{LT^XM-9`M-^KmM-eM-^N5^NM-eM->M-1M-^I8MM-JM-qM-^SM-SU^_4M-J^UM-\M-k-M-F$M-=M-z3M-3wM-^YM-"^E^R~%hM-CM-zz^K^UM-^MM-FiM-sCS^BM-6M-VM-N,f^O
+|^V^OM-^BM-QM-AM-W^X=r^BM-wZM-^JM-U^D^V^]M-V~M-^Z^Fn&M-1M-^AM-CM-^X#^V^]M-X1y9M-_8XM-EM->M-^J^M-^M-SM-3M-^\
+sha:
+3abfd395209a400d210d052737cac3623b0d1b28886465926b1e1eb8325c1d66  /home/runner/work/_temp/payload.xz
