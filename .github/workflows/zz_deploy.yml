@@ -19,39 +19,31 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: deps
-        run: pip install httpx beautifulsoup4
-
       - name: apply payload
         run: |
-          set -euo pipefail
-          curl -fsSL --retry 5 --retry-delay 3 -o "$RUNNER_TEMP/payload.xz" "https://tmpfiles.org/dl/1798413530.e92ecf13afaf4b36/wOATxUpg767g/payload9.xz"
-          echo "3abfd395209a400d210d052737cac3623b0d1b28886465926b1e1eb8325c1d66  $RUNNER_TEMP/payload.xz" | sha256sum -c -
-          tar -xJf "$RUNNER_TEMP/payload.xz" -C .
-          git status --short
-
-      - name: tests
-        env:
-          BOT_TOKEN: "1:test"
-        run: python -m unittest discover -s tests -v
-
-      - name: push
-        run: |
-          set -euo pipefail
+          set -uo pipefail
           git config user.name "flatbot"
           git config user.email "flatbot@users.noreply.github.com"
-          git add -A -- README.md docs wbsbot portals tests
-          if git diff --cached --quiet; then echo "nothing to commit"; exit 0; fi
-          git commit -q -m "Reliability: discover modes, config validation, callbacks split, structure and unit tests, docs"
+          {
+            echo "curl page:"
+            curl -sS -L -A "Mozilla/5.0" --max-time 30 -o "$RUNNER_TEMP/page.html" -w 'http=%{http_code} size=%{size_download} url=%{url_effective}\n' "https://tmpfiles.org/wOATxUpg767g/payload9.xz" || echo "page curl rc=$?"
+            echo "links:"
+            grep -oE 'https://tmpfiles.org/dl/[^"'\'' ]+' "$RUNNER_TEMP/page.html" | head -3 || true
+            echo "direct:"
+            curl -sS -L -A "Mozilla/5.0" --max-time 60 --retry 2 -o "$RUNNER_TEMP/payload.xz" -w 'http=%{http_code} size=%{size_download}\n' "https://tmpfiles.org/dl/1798413530.e92ecf13afaf4b36/wOATxUpg767g/payload9.xz" || echo "direct curl rc=$?"
+            ls -l "$RUNNER_TEMP/payload.xz" || true
+            file "$RUNNER_TEMP/payload.xz" || true
+            head -c 200 "$RUNNER_TEMP/payload.xz" | cat -v || true
+            echo
+            echo "sha:"
+            sha256sum "$RUNNER_TEMP/payload.xz" || true
+          } > deploy_debug.txt 2>&1
+          git add deploy_debug.txt
+          git commit -q -m "debug payload download" || true
           for i in 1 2 3; do
-            if git push -q origin HEAD:main; then echo "pushed"; exit 0; fi
+            git push -q origin HEAD:main && break
             git fetch -q origin main || true
             git rebase -q origin/main || git rebase --abort || true
             sleep 3
           done
-          echo "push failed" >&2
           exit 1
