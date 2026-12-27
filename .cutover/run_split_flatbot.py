@@ -1,0 +1,80 @@
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from split_code import split
+
+groups = {
+ "util": "_fold _num_fmt _priority_of _is_developer_ad _PRIVATE_SOURCES _today_berlin _bump_day _bump_filter_stat _fmt_posted _fmt_age _real_seen_count",
+ "settings": "ROOT CONFIG_PATH STATE_DIR STATE_PATH STATE_BACKUP_PATH BERLIN_TZ log MAX_PUSH_PER_RUN MAX_PRIORITY_PUSH_PER_RUN RUN_BUDGET_SEC STATE_KEEP_DAYS MAX_SEEN MAX_LISTINGS REQUEST_TIMEOUT LOOP_MAX_SEC LOOP_POLL_WAIT ALERT_COOLDOWN QUALITY_VERSION REMOVE_PUSH_LIMIT GEO_KEEP_DAYS OUTBOX_MAX OUTBOX_TTL OUTBOX_MAX_TRIES OUTBOX_DRAIN_MAX SOURCE_MISS_LIMIT IBW_FULL_SCAN_PERIOD ALIVE_TIMEOUT ALIVE_PERIOD_PRIO ALIVE_CHECK_MAX ALIVE_GONE_MARKERS DEFAULTS SETTABLE HELP deep_merge load_config save_config set_path coerce",
+ "state_store": "load_state normalize_portal_rows prune_portal_state _row_seen_keys _trim_catalog save_state",
+ "ads": "KA_BASE WGG_BASE IS24_API BASE_HEADERS SourceError Ad SOURCE_NAMES _euro _size_rooms _parse_posted _district _BERLIN_BEZIRKE _BERLIN_ORTS_TEILE _PLACE_PATTERNS _place_patterns _district_from_text _bezirk_name _berlin_plz _BERLIN_WORD_RE _BERLIN_PLZ_RE _ad_is_berlin",
+ "sources.ka": "_KA_SWAP_RE _KA_NO_SWAP_RE _KA_SHORT_TERM_RE _KA_FURNISHED_RE _KA_UNFURNISHED_RE _KA_JC_REJECT_RE _ka_reject_reason _ka_eligible KA_EXTRA_QUERIES _ka_search_url _ka_fetch_detail kleinanzeigen",
+ "sources.misc": "IMMOWELT_URL OHNE_MAKLER_URL immowelt ohne_makler wggesucht immoscout",
+ "sources.ibw": "IBW_URL IBW_DEVELOPERS _de_float _ibw_field _ibw_card inberlinwohnen FETCHERS",
+ "wbs": "WBS_LIMITS JC_BASE JC_SOCIAL JC_HEAT JC_KLIMA JC_EXTRA JC_SOCIAL_EXTRA JC_HEAT_EXTRA JC_KLIMA_EXTRA CHANCE_LABELS CHANCE_RANK _AGE_RE _WG_RE is_wg wbs_income_limit parse_wbs_detail _wbs_label_match wbs_fit jc_base jc_heat jobcenter_chance",
+ "filters": "_match_reject_reason matches near_miss",
+ "telegram": "tg_call send_status send _outbox_list _queue_message send_or_queue drain_outbox",
+ "render": "_district_hint google_maps_url developer_of render broadcast",
+ "catalog": "_catalog_rows _user_catalog _catalog_chunks _send_catalog_page",
+ "digest": "send_digest maybe_send_reminders maybe_send_daily",
+ "geo": "_to_ads NOMINATIM_URL VBB_NEARBY_URL GEO_HEADERS _haversine_m _metro_lookup _enrich_geo _wbs_from_detail _enrich_wbs",
+ "dedup": "_canon_url _street_key _fp_key _url_id_key _norm_rooms _flat_same_row _mark_same_row _same_flat_key _same_flat_other_source DEDUP_CLEANUP cleanup_old_duplicates",
+ "marks": "MARK_ALIAS_VERSION _is_mark_alias _flat_alias_keys _marks_for _flat_marked _ad_marked _key_flat_marked _row_flat_marked _add_flat_mark _clear_flat_mark attach_mark_aliases",
+ "users": "PER_USER_KEYS user_cfg save_user_value user_paused set_user_paused ensure_subscribed _save_tg_user _anyone_active user_hidden user_applied user_reminded _user_key_map is_owner _users_sig _recipients _near_recipients _any_priority _has_priority_users",
+ "health": "_url_alive _sort_priority prune_disabled_sources _alert_allowed send_alert send_owner _portal_quality_issues check_portal_quality _mark_removed _mark_source_missing _notify_removed _check_priority_alive",
+ "ingest": "_ingest",
+ "cycle": "run_cycle",
+ "commands": "cmd_set cmd_list cmd_wbs cmd_limit cmd_status",
+ "letters": "cmd_apply _send_apply_letter",
+ "ui": "_page_keyboard DISTRICTS_UI BTN_HOME BTN_FILTERS BTN_LIST BTN_APPLY BTN_STATUS BTN_HELP REMOVE_KEYBOARD UI_KEYS CHANCE_UI BOT_COMMANDS _btn _kb _num_out _opt_rows",
+ "keywords": "DEFAULT_EXCLUDE_KEYWORDS _keyword_lists _custom_stop_words _parse_keywords _save_keywords _filter_lines _search_text",
+ "admin": "_admin_text",
+ "menus": "_home_kb _near_menu _remind_menu _prio_menu _words_menu",
+ "menus_filters": "_filters_menu _price_menu _size_menu _smin_menu _smax_menu ROOM_PRESETS _rooms_menu _dist_menu _metro_menu _chance_menu _profile_menu _profile_hh_menu _profile_wbs_menu MENU_BUILDERS MENU_AFTER_SET",
+ "menu_actions": "_show_menu register_commands",
+ "callbacks": "_handle_filter_cb _handle_callback",
+ "handlers": "handle_update poll_updates",
+ "logs": "_TOKEN_RE _LONG_ID_RE mask_sensitive MaskingFormatter setup_logging",
+ "runtime": "one_pass loop_mode",
+}
+docs = {
+ "util": "Small pure helpers shared by many modules: text folding, number formatting, priority lookup, dates and count formatting.",
+ "settings": "Paths, tunable constants, default config, help text and config.json load/save.",
+ "state_store": "state.json load/save, migration and catalog trimming.",
+ "ads": "The Ad object, source names and shared Berlin/price/date/room parsing helpers.",
+ "sources.ka": "Kleinanzeigen source: search queries, detail parsing and filters.",
+ "sources.misc": "Immowelt, Ohne-Makler, WG-Gesucht and Immoscout sources.",
+ "sources.ibw": "inberlinwohnen source and the FETCHERS table of all listing sources.",
+ "wbs": "WBS rules, Jobcenter limits and chance calculation.",
+ "filters": "Listing filter matching and near-miss logic.",
+ "telegram": "Telegram API calls, message sending and the outbox queue.",
+ "render": "Listing card text and broadcast helper.",
+ "catalog": "User catalog listing, paging and sending pages.",
+ "digest": "Daily digest and reminders.",
+ "geo": "Metro distance lookup and WBS/geo enrichment.",
+ "dedup": "Duplicate detection and cleanup.",
+ "marks": "Per-user hidden/applied marks and mark aliases.",
+ "users": "Subscriber records, per-user settings, recipients and owner checks.",
+ "health": "Listing liveness checks, portal quality checks, removals and owner alerts.",
+ "ingest": "One ingestion pass: filters, dedup, alerts and state updates.",
+ "cycle": "One full scan cycle over all sources.",
+ "commands": "Text commands: /set, /list, /wbs, /limit, /status.",
+ "letters": "Apply letter generation and /apply.",
+ "ui": "Keyboard helpers, button labels and command list.",
+ "keywords": "Include/exclude keyword settings and filter summary lines.",
+ "admin": "Admin panel text with subscribers.",
+ "menus": "Main menu keyboards: home, near, remind, priority, words.",
+ "menus_filters": "Filter menu keyboards and the MENU_BUILDERS table.",
+ "menu_actions": "Opening menus and registering bot commands.",
+ "callbacks": "Inline button callback handlers.",
+ "handlers": "Telegram update handling and long polling.",
+ "logs": "Logging setup and masking of tokens and long IDs.",
+ "runtime": "One pass and long loop modes of the bot.",
+}
+
+flatbot_root = "/tmp/wb5"  # unused
+report, nodes = split("/tmp/flatbot_orig.py", "wbsbot", groups, docs,
+    fixups={"settings": [("ROOT = Path(__file__).resolve().parent\n", "ROOT = Path(__file__).resolve().parent.parent\n")]})
+for m, sz in report.items():
+    flag = "  <-- BIG" if sz > 14000 else ""
+    print(f"{m:15s} {sz:6d} B{flag}")
