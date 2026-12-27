@@ -3,15 +3,19 @@ name: tests
 on:
   push:
     paths:
-      - 'flatbot.py'
-      - 'portals.py'
+      - 'wbsbot/**'
+      - 'portals/**'
       - 'tests/**'
+      - '.github/workflows/flatbot.yml'
+      - '.github/workflows/watchdog.yml'
       - '.github/workflows/tests.yml'
   pull_request:
     paths:
-      - 'flatbot.py'
-      - 'portals.py'
+      - 'wbsbot/**'
+      - 'portals/**'
       - 'tests/**'
+      - '.github/workflows/flatbot.yml'
+      - '.github/workflows/watchdog.yml'
       - '.github/workflows/tests.yml'
   workflow_dispatch:
 
