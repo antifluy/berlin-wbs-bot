@@ -1,0 +1,189 @@
+name: flatbot
+
+on:
+  schedule:
+    # Every 10 minutes: GitHub keeps one running and one pending run in the
+    # flatbot concurrency group, so a fresh run starts right after the current
+    # one ends instead of waiting for the next hourly cron.
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: flatbot
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    # GitHub kills a job at 6h. flatbot.py --loop stops by itself after
+    # LOOP_MAX_SEC (5h25m), then state is committed. The next scheduled or
+    # queued run starts right after and keeps the bot online 24/7.
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: deps
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: state repo
+        env:
+          STATE_DEPLOY_KEY: ${{ secrets.STATE_DEPLOY_KEY }}
+          STATE_REPO: antifluy/berlin-wbs-bot-state
+        run: |
+          # Subscriber data lives in a private repo; this public repo has code.
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$STATE_DEPLOY_KEY" > "$HOME/.ssh/state_key"
+          chmod 600 "$HOME/.ssh/state_key"
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$HOME/.ssh/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/state_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
+          echo "GIT_SSH_COMMAND=$GIT_SSH_COMMAND" >> "$GITHUB_ENV"
+          rm -rf "$RUNNER_TEMP/state"
+          git clone -q "git@github.com:${STATE_REPO}.git" "$RUNNER_TEMP/state"
+          git -C "$RUNNER_TEMP/state" config user.name "flatbot"
+          git -C "$RUNNER_TEMP/state" config user.email "flatbot@users.noreply.github.com"
+          echo "STATE_DIR=$RUNNER_TEMP/state" >> "$GITHUB_ENV"
+          python -c 'import json, sys; st = json.load(open(sys.argv[1], encoding="utf-8")); print("state loaded: subs=%d listings=%d" % (len(st.get("subs") or []), len(st.get("listings") or {})))' "$RUNNER_TEMP/state/state.json"
+
+      - name: run
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          PYTHONUNBUFFERED: "1"
+          PORTAL_PW: "1"
+          LOOP_MAX_SEC: "19500"
+        run: |
+          git config user.name "flatbot"
+          git config user.email "flatbot@users.noreply.github.com"
+          # A run queued behind the previous one keeps the old head commit.
+          # Take the freshest branch before starting, otherwise the bot works
+          # on old portals/config and its pushes conflict with newer commits.
+          git fetch -q origin "${GITHUB_REF_NAME}" || true
+          git reset --hard -q "origin/${GITHUB_REF_NAME}" || true
+          snapshot_public() {
+            # config.json and portals.json have no personal data and stay public.
+            for f in config.json portals.json; do
+              if [ -f "$f" ]; then cp "$f" "/tmp/pub_$f"; fi
+            done
+            for i in 1 2 3; do
+              git fetch -q origin "${GITHUB_REF_NAME}" || true
+              git reset --hard -q "origin/${GITHUB_REF_NAME}" || true
+              for f in config.json portals.json; do
+                if [ -f "/tmp/pub_$f" ]; then cp "/tmp/pub_$f" "$f"; fi
+              done
+              git add -A config.json portals.json 2>/dev/null || true
+              if git diff --cached --quiet; then return 0; fi
+              git commit -q -m "$1" || true
+              if git push -q; then return 0; fi
+              sleep 3
+            done
+            return 1
+          }
+          snapshot_state() {
+            # Subscriber data goes only to the private state repo. Its history
+            # is a single snapshot commit: amend and force-push replace the
+            # previous snapshot, so the repo does not grow and old copies of
+            # subscriber data do not pile up in history.
+            for f in state.json state.backup.json; do
+              if [ -f "$STATE_DIR/$f" ]; then cp "$STATE_DIR/$f" "/tmp/state_$f"; fi
+            done
+            for i in 1 2 3; do
+              git -C "$STATE_DIR" fetch -q origin main || true
+              git -C "$STATE_DIR" reset -q origin/main || true
+              for f in state.json state.backup.json; do
+                if [ -f "/tmp/state_$f" ]; then cp "/tmp/state_$f" "$STATE_DIR/$f"; fi
+              done
+              git -C "$STATE_DIR" add -A state.json state.backup.json 2>/dev/null || true
+              if git -C "$STATE_DIR" diff --cached --quiet; then return 0; fi
+              git -C "$STATE_DIR" commit -q --amend --no-edit -m "$1" \
+                || git -C "$STATE_DIR" commit -q -m "$1" || true
+              if git -C "$STATE_DIR" push -q --force origin HEAD:main; then return 0; fi
+              sleep 3
+            done
+            return 1
+          }
+          snapshot() {
+            snapshot_state "$1 state" || echo "state snapshot push failed"
+            snapshot_public "$1 config" || echo "config snapshot push failed"
+          }
+          python flatbot.py --loop &
+          BOT_PID=$!
+          while kill -0 "$BOT_PID" 2>/dev/null; do
+            sleep 120
+            kill -0 "$BOT_PID" 2>/dev/null || break
+            snapshot "state snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          done
+          wait "$BOT_PID"
+
+      - name: alert on failure
+        if: failure()
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |
+          python flatbot.py --alert "⚠️ Задание flatbot завершилось с ошибкой. Проверь Actions → flatbot." || true
+
+      - name: persist state
+        if: always()
+        run: |
+          git config user.name "flatbot"
+          git config user.email "flatbot@users.noreply.github.com"
+          snapshot_public() {
+            for f in config.json portals.json; do
+              if [ -f "$f" ]; then cp "$f" "/tmp/pub_$f"; fi
+            done
+            for i in 1 2 3; do
+              git fetch -q origin "${GITHUB_REF_NAME}" || true
+              git reset --hard -q "origin/${GITHUB_REF_NAME}" || true
+              for f in config.json portals.json; do
+                if [ -f "/tmp/pub_$f" ]; then cp "/tmp/pub_$f" "$f"; fi
+              done
+              git add -A config.json portals.json 2>/dev/null || true
+              if git diff --cached --quiet; then return 0; fi
+              git commit -q -m "$1" || true
+              if git push -q; then return 0; fi
+              sleep 3
+            done
+            return 1
+          }
+          snapshot_state() {
+            # Subscriber data goes only to the private state repo. Its history
+            # is a single snapshot commit: amend and force-push replace the
+            # previous snapshot, so the repo does not grow and old copies of
+            # subscriber data do not pile up in history.
+            for f in state.json state.backup.json; do
+              if [ -f "$STATE_DIR/$f" ]; then cp "$STATE_DIR/$f" "/tmp/state_$f"; fi
+            done
+            for i in 1 2 3; do
+              git -C "$STATE_DIR" fetch -q origin main || true
+              git -C "$STATE_DIR" reset -q origin/main || true
+              for f in state.json state.backup.json; do
+                if [ -f "/tmp/state_$f" ]; then cp "/tmp/state_$f" "$STATE_DIR/$f"; fi
+              done
+              git -C "$STATE_DIR" add -A state.json state.backup.json 2>/dev/null || true
+              if git -C "$STATE_DIR" diff --cached --quiet; then return 0; fi
+              git -C "$STATE_DIR" commit -q --amend --no-edit -m "$1" \
+                || git -C "$STATE_DIR" commit -q -m "$1" || true
+              if git -C "$STATE_DIR" push -q --force origin HEAD:main; then return 0; fi
+              sleep 3
+            done
+            return 1
+          }
+          rc=0
+          ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          if [ -n "$STATE_DIR" ] && [ -f "$STATE_DIR/state.json" ]; then
+            if ! snapshot_state "state $ts"; then rc=1; fi
+          fi
+          if ! snapshot_public "config $ts"; then rc=1; fi
+          if [ "$rc" != 0 ]; then
+            echo "push failed after 3 attempts" >&2
+            exit 1
+          fi
