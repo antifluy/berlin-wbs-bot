@@ -1,22 +1,13 @@
 """Logs hide tokens and long numeric IDs."""
-from pathlib import Path
 import asyncio
 import io
 import logging
-import os
-import sys
+import unittest
 
-os.environ.setdefault("BOT_TOKEN", "1:test")
-ROOT = Path(__file__).resolve().parents[1]
-for _p in (str(ROOT), str(Path(__file__).resolve().parent)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-
-
-import watchdog  # noqa: E402
-from support import BotCase  # noqa: E402
-from wbsbot.logs import MaskingFormatter, mask_sensitive, setup_logging  # noqa: E402
-from wbsbot.telegram import send_status  # noqa: E402
+import watchdog
+from support import BotCase
+from wbsbot.logs import MaskingFormatter, mask_sensitive, setup_logging
+from wbsbot.telegram import send_status
 
 
 class LoggingPrivacyTests(BotCase):

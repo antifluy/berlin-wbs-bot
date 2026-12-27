@@ -1,23 +1,15 @@
 """Listing liveness checks, removed alerts, priority checks."""
-from pathlib import Path
 import asyncio
-import os
-import sys
 import time
+import unittest
 
-os.environ.setdefault("BOT_TOKEN", "1:test")
-ROOT = Path(__file__).resolve().parents[1]
-for _p in (str(ROOT), str(Path(__file__).resolve().parent)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+import portals
 
-import portals  # noqa: E402
-
-from support import BotCase, make_http, mkad, mkcfg, mkst, row_of  # noqa: E402
-from wbsbot.callbacks import _handle_callback  # noqa: E402
-from wbsbot.health import _check_priority_alive, _url_alive  # noqa: E402
-from wbsbot.ingest import _ingest  # noqa: E402
-from wbsbot.marks import _key_flat_marked  # noqa: E402
+from support import BotCase, make_http, mkad, mkcfg, mkst, row_of
+from wbsbot.callbacks import _handle_callback
+from wbsbot.health import _check_priority_alive, _url_alive
+from wbsbot.ingest import _ingest
+from wbsbot.marks import _key_flat_marked
 
 
 class AliveTests(BotCase):

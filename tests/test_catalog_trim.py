@@ -1,21 +1,13 @@
 """Catalog trimming, dedup and ingest of dead ads."""
-from pathlib import Path
 import asyncio
-import os
-import sys
+import unittest
 
-os.environ.setdefault("BOT_TOKEN", "1:test")
-ROOT = Path(__file__).resolve().parents[1]
-for _p in (str(ROOT), str(Path(__file__).resolve().parent)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+import portals
 
-import portals  # noqa: E402
-
-from support import BotCase, make_http, mkad, mkcfg, mkst, patched, row_of  # noqa: E402
-from wbsbot.dedup import _canon_url  # noqa: E402
-from wbsbot.ingest import _ingest  # noqa: E402
-from wbsbot.state_store import _row_seen_keys, _trim_catalog  # noqa: E402
+from support import BotCase, make_http, mkad, mkcfg, mkst, patched, row_of
+from wbsbot.dedup import _canon_url
+from wbsbot.ingest import _ingest
+from wbsbot.state_store import _row_seen_keys, _trim_catalog
 
 
 class CatalogTrimTests(BotCase):

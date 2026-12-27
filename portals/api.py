@@ -1,4 +1,4 @@
-"""Public portal API: autodiscover, fetch, probe, probe_all, doctor."""
+"""Public portal API: autodiscover, discover, fetch, probe, probe_all, doctor."""
 from __future__ import annotations
 
 from bs4 import BeautifulSoup
@@ -10,7 +10,7 @@ import re
 
 from .fetch import _fetch_one, _quick_count, _warmup
 from .page import _candidates
-from .store import AUTODISCOVER_MAX, BASE_HEADERS, Deadline, NULL_DL, PortalEmpty, PortalError, REQUEST_TIMEOUT, SEARCH_HINTS, SKIP_HINTS, get, log, names
+from .store import AUTODISCOVER_MAX, BASE_HEADERS, Deadline, NULL_DL, PortalEmpty, PortalError, REQUEST_TIMEOUT, SEARCH_HINTS, SKIP_HINTS, enabled_names, get, load, log, names, save
 from .text import _extract_cards
 
 
@@ -57,6 +57,36 @@ async def autodiscover(http, name: str, p: dict, dl: Deadline) -> str | None:
             return url
         await asyncio.sleep(0.6)
     return None
+
+
+async def discover(name: str, save_result: bool = True) -> str | None:
+    """Find a working listing URL for one portal (autodiscover) and, when
+    found, store it as the portal's url in portals.json."""
+    p = get(name)
+    async with httpx.AsyncClient(follow_redirects=True,
+                                 timeout=REQUEST_TIMEOUT) as http:
+        found = await autodiscover(http, name, p, NULL_DL)
+    print(f"=== {name} :: discover -> {found or 'ничего не нашлось'}")
+    if found and save_result:
+        data = load()
+        if isinstance(data.get(name), dict):
+            data[name]["url"] = found
+            save(data)
+            print(f"  сохранено в portals.json: {name}.url = {found}")
+    return found
+
+
+async def discover_all(save_result: bool = True) -> dict:
+    """Run discover for every enabled portal. Errors of one portal do not
+    stop the others. Returns {portal: found url or None}."""
+    out: dict[str, str | None] = {}
+    for name in enabled_names():
+        try:
+            out[name] = await discover(name, save_result=save_result)
+        except Exception as exc:
+            print(f"=== {name} :: ERROR {exc}")
+            out[name] = None
+    return out
 
 
 async def fetch(http, name: str, p: dict | None = None,

@@ -9,6 +9,8 @@ import logging
 import os
 import sys
 
+from .config_check import sanitize_config as _sanitize_config
+
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -226,7 +228,8 @@ HELP = (
 
 
 def deep_merge(base: dict, override: dict) -> dict:
-    out = dict(base)
+    # Copy nested dicts of base too, so sanitizing cfg never mutates DEFAULTS.
+    out = {k: (dict(v) if isinstance(v, dict) else v) for k, v in base.items()}
     for k, v in (override or {}).items():
         if isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = deep_merge(out[k], v)
@@ -235,12 +238,31 @@ def deep_merge(base: dict, override: dict) -> dict:
     return out
 
 
+def sanitize_config(cfg: dict) -> tuple[dict, list[str]]:
+    """Reset broken config values to DEFAULTS; rules live in config_check.py."""
+    return _sanitize_config(cfg, DEFAULTS)
+
+
 def load_config() -> dict:
-    raw = {}
+    raw: dict = {}
     if CONFIG_PATH.exists():
-        raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        try:
+            loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as exc:
+            log.warning("config.json unreadable (%s); using defaults", exc)
+            loaded = None
+        if isinstance(loaded, dict):
+            raw = loaded
+        elif loaded is not None:
+            log.warning("config.json must be a JSON object; using defaults")
     cfg = deep_merge(DEFAULTS, raw)
-    cfg["bot_token"] = (os.environ.get("BOT_TOKEN") or cfg.get("bot_token") or "").strip()
+    cfg, bad = sanitize_config(cfg)
+    if bad:
+        log.warning("config.json: bad values reset to defaults: %s",
+                    ", ".join(bad))
+    env_token = os.environ.get("BOT_TOKEN") or ""
+    file_token = cfg.get("bot_token") if isinstance(cfg.get("bot_token"), str) else ""
+    cfg["bot_token"] = (env_token or file_token or "").strip()
     if not cfg["bot_token"] or ":" not in cfg["bot_token"]:
         sys.exit("BOT_TOKEN missing: set the Actions secret or put it in config.json")
     return cfg

@@ -5,7 +5,7 @@ The code is split into small modules:
   text   - shared parsing helpers (price, street, district, WBS, hrefs)
   page   - page parsing: cards, embedded JSON, listing objects
   fetch  - fetch one portal: render fallback, detail prices, retries
-  api    - autodiscover, fetch, probe, probe_all, doctor
+  api    - autodiscover, discover, discover_all, fetch, probe, probe_all, doctor
 Everything public is re-exported here, so `import portals; portals.fetch(...)`
 keeps working.
 """

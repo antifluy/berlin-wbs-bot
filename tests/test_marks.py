@@ -1,24 +1,16 @@
 """Hide/apply marks across duplicate listings and callbacks."""
-from pathlib import Path
 import asyncio
-import os
-import sys
+import unittest
 
-os.environ.setdefault("BOT_TOKEN", "1:test")
-ROOT = Path(__file__).resolve().parents[1]
-for _p in (str(ROOT), str(Path(__file__).resolve().parent)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+import portals
 
-import portals  # noqa: E402
-
-from support import BotCase, mkad, mkst, row_of  # noqa: E402
-from wbsbot.callbacks import _handle_callback  # noqa: E402
-from wbsbot.catalog import _user_catalog  # noqa: E402
-from wbsbot.health import _mark_removed  # noqa: E402
-from wbsbot.marks import _ad_marked, _key_flat_marked  # noqa: E402
-from wbsbot.ui import _page_keyboard  # noqa: E402
-from wbsbot.users import _recipients, user_cfg  # noqa: E402
+from support import BotCase, mkad, mkst, row_of
+from wbsbot.callbacks import _handle_callback
+from wbsbot.catalog import _user_catalog
+from wbsbot.health import _mark_removed
+from wbsbot.marks import _ad_marked, _key_flat_marked
+from wbsbot.ui import _page_keyboard
+from wbsbot.users import _recipients, user_cfg
 
 
 class MarkTests(BotCase):

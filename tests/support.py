@@ -41,12 +41,16 @@ def patch_all(name, value):
     Modules import names with `from .other import name`, so a test that wants
     to replace a function or constant must patch every copy of the name.
     Returns a list of (module, name, old value) for restore_all().
+    Raises AssertionError when no module has the name: a typo or a renamed
+    function must fail the test instead of silently patching nothing.
     """
     saved = []
     for mod in _wbsbot_modules():
         if hasattr(mod, name):
             saved.append((mod, name, getattr(mod, name)))
             setattr(mod, name, value)
+    if not saved:
+        raise AssertionError(f"patch_all: {name!r} not found in any wbsbot module")
     return saved
 
 
@@ -99,9 +103,10 @@ def mkst(users=(111, 222), filters=None, **extra):
 def mkad(key, source, url, street="Teststraße 1", price=500, size=40.0,
          rooms=2.0, district="Lichtenberg", title="Wohnung Test", **kw):
     body = kw.pop("body", "")
+    wbs = kw.pop("wbs", "none")
     return Ad(key=key, source=source, title=title, url=url, price=price,
                       size=size, rooms=rooms, district=district, body=body,
-                      street=street, developer=None, wbs="none", **kw)
+                      street=street, developer=None, wbs=wbs, **kw)
 
 
 def row_of(ad, ts=1000, **extra):

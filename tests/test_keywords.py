@@ -1,24 +1,15 @@
 """Include/exclude keyword filters."""
-import copy
-from pathlib import Path
 import asyncio
-import os
-import sys
+import copy
+import unittest
 
-os.environ.setdefault("BOT_TOKEN", "1:test")
-ROOT = Path(__file__).resolve().parents[1]
-for _p in (str(ROOT), str(Path(__file__).resolve().parent)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-
-
-from support import BotCase, mkad, mkst, permissive  # noqa: E402
-from wbsbot.callbacks import _handle_filter_cb  # noqa: E402
-from wbsbot.filters import _match_reject_reason  # noqa: E402
-from wbsbot.handlers import handle_update  # noqa: E402
-from wbsbot.keywords import _custom_stop_words, _filter_lines, _keyword_lists  # noqa: E402
-from wbsbot.settings import DEFAULTS  # noqa: E402
-from wbsbot.users import user_cfg  # noqa: E402
+from support import BotCase, mkad, mkst, permissive
+from wbsbot.callbacks import _handle_filter_cb
+from wbsbot.filters import _match_reject_reason
+from wbsbot.handlers import handle_update
+from wbsbot.keywords import _custom_stop_words, _filter_lines, _keyword_lists
+from wbsbot.settings import DEFAULTS
+from wbsbot.users import user_cfg
 
 
 class KeywordTests(BotCase):

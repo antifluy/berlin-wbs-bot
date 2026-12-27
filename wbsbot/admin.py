@@ -13,8 +13,8 @@ async def _admin_text(http, cfg, st) -> str:
     for c in st.get("subs") or []:
         try:
             subs.append(int(c))
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as exc:
+            log.debug("admin: skip non-numeric subscriber %r: %s", c, exc)
     users = st.get("users") or {}
     sub_set = set(subs)
     order = [str(c) for c in subs]

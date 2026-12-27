@@ -11,19 +11,27 @@ from .geo import _to_ads
 from .settings import GEO_KEEP_DAYS, MAX_LISTINGS, MAX_SEEN, STATE_BACKUP_PATH, STATE_KEEP_DAYS, STATE_PATH, log
 
 
+def _read_state_file(path) -> dict:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("state file is not a JSON object")
+    return data
+
+
 def load_state() -> dict:
     st: dict = {}
     if STATE_PATH.exists():
         try:
-            st = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            log.warning("state.json unreadable, trying backup")
+            st = _read_state_file(STATE_PATH)
+        except (json.JSONDecodeError, OSError, ValueError) as exc:
+            log.warning("state.json unreadable (%s), trying backup", exc)
             st = {}
             try:
                 if STATE_BACKUP_PATH.exists():
-                    st = json.loads(STATE_BACKUP_PATH.read_text(encoding="utf-8"))
+                    st = _read_state_file(STATE_BACKUP_PATH)
                     log.warning("state restored from backup")
-            except (json.JSONDecodeError, OSError):
+            except (json.JSONDecodeError, OSError, ValueError) as exc2:
+                log.warning("state backup unreadable (%s), starting empty", exc2)
                 st = {}
     st.setdefault("seen", {})
     st.setdefault("subs", [])
@@ -82,8 +90,8 @@ def load_state() -> dict:
     if not st.get("owner_id") and isinstance(st.get("subs"), list) and st["subs"]:
         try:
             st["owner_id"] = int(st["subs"][0])
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as exc:
+            log.debug("owner_id from first subscriber failed: %s", exc)
     if not st.get("subs_healed"):
         subs = st.get("subs")
         if not isinstance(subs, list):
@@ -92,8 +100,8 @@ def load_state() -> dict:
         for c in subs:
             try:
                 known.add(int(c))
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as exc:
+                log.debug("skip non-numeric subscriber %r: %s", c, exc)
         restored = 0
         for uid, u in (st.get("users") or {}).items():
             if not isinstance(u, dict) or u.get("unsubscribed"):
@@ -232,8 +240,8 @@ def save_state(st: dict):
             btmp = STATE_BACKUP_PATH.with_suffix(".json.tmp")
             btmp.write_text(old_text, encoding="utf-8")
             btmp.replace(STATE_BACKUP_PATH)
-    except (json.JSONDecodeError, OSError):
-        pass
+    except (json.JSONDecodeError, OSError) as exc:
+        log.debug("state backup not updated: %s", exc)
     tmp = STATE_PATH.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(st, ensure_ascii=False, separators=(",", ":")),
                    encoding="utf-8")
