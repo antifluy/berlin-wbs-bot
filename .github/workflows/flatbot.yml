@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   run:
@@ -52,6 +52,11 @@ jobs:
           git clone -q "git@github.com:${STATE_REPO}.git" "$RUNNER_TEMP/state"
           git -C "$RUNNER_TEMP/state" config user.name "flatbot"
           git -C "$RUNNER_TEMP/state" config user.email "flatbot@users.noreply.github.com"
+          # Runtime-changed settings live in the private state repo too; take
+          # them over the public defaults before the bot starts.
+          for f in config.json portals.json; do
+            if [ -f "$RUNNER_TEMP/state/$f" ]; then cp "$RUNNER_TEMP/state/$f" "$f"; fi
+          done
           echo "STATE_DIR=$RUNNER_TEMP/state" >> "$GITHUB_ENV"
           python -c 'import json, sys; st = json.load(open(sys.argv[1], encoding="utf-8")); print("state loaded: subs=%d listings=%d" % (len(st.get("subs") or []), len(st.get("listings") or {})))' "$RUNNER_TEMP/state/state.json"
 
@@ -69,51 +74,36 @@ jobs:
           # on old portals/config and its pushes conflict with newer commits.
           git fetch -q origin "${GITHUB_REF_NAME}" || true
           git reset --hard -q "origin/${GITHUB_REF_NAME}" || true
-          snapshot_public() {
-            # config.json and portals.json have no personal data and stay public.
-            for f in config.json portals.json; do
-              if [ -f "$f" ]; then cp "$f" "/tmp/pub_$f"; fi
-            done
-            for i in 1 2 3; do
-              git fetch -q origin "${GITHUB_REF_NAME}" || true
-              git reset --hard -q "origin/${GITHUB_REF_NAME}" || true
-              for f in config.json portals.json; do
-                if [ -f "/tmp/pub_$f" ]; then cp "/tmp/pub_$f" "$f"; fi
-              done
-              git add -A config.json portals.json 2>/dev/null || true
-              if git diff --cached --quiet; then return 0; fi
-              git commit -q -m "$1" || true
-              if git push -q; then return 0; fi
-              sleep 3
-            done
-            return 1
-          }
           snapshot_state() {
-            # Subscriber data goes only to the private state repo. Its history
-            # is a single snapshot commit: amend and force-push replace the
-            # previous snapshot, so the repo does not grow and old copies of
-            # subscriber data do not pile up in history.
+            # Everything the bot writes at runtime goes only to the private
+            # state repo: state.json, state.backup.json and the runtime copies
+            # of config.json and portals.json. Its history is a single snapshot
+            # commit (amend + force-with-lease): the repo does not grow, old
+            # copies do not pile up, and a concurrent push (watchdog.json) is
+            # not overwritten.
             for f in state.json state.backup.json; do
               if [ -f "$STATE_DIR/$f" ]; then cp "$STATE_DIR/$f" "/tmp/state_$f"; fi
+            done
+            for f in config.json portals.json; do
+              if [ -f "$f" ]; then cp "$f" "/tmp/state_$f"; fi
             done
             for i in 1 2 3; do
               git -C "$STATE_DIR" fetch -q origin main || true
               git -C "$STATE_DIR" reset -q origin/main || true
-              for f in state.json state.backup.json; do
+              for f in state.json state.backup.json config.json portals.json; do
                 if [ -f "/tmp/state_$f" ]; then cp "/tmp/state_$f" "$STATE_DIR/$f"; fi
               done
-              git -C "$STATE_DIR" add -A state.json state.backup.json 2>/dev/null || true
+              git -C "$STATE_DIR" add -A state.json state.backup.json config.json portals.json 2>/dev/null || true
               if git -C "$STATE_DIR" diff --cached --quiet; then return 0; fi
               git -C "$STATE_DIR" commit -q --amend --no-edit -m "$1" \
                 || git -C "$STATE_DIR" commit -q -m "$1" || true
-              if git -C "$STATE_DIR" push -q --force origin HEAD:main; then return 0; fi
+              if git -C "$STATE_DIR" push -q --force-with-lease origin HEAD:main; then return 0; fi
               sleep 3
             done
             return 1
           }
           snapshot() {
             snapshot_state "$1 state" || echo "state snapshot push failed"
-            snapshot_public "$1 config" || echo "config snapshot push failed"
           }
           python flatbot.py --loop &
           BOT_PID=$!
@@ -136,43 +126,30 @@ jobs:
         run: |
           git config user.name "flatbot"
           git config user.email "flatbot@users.noreply.github.com"
-          snapshot_public() {
-            for f in config.json portals.json; do
-              if [ -f "$f" ]; then cp "$f" "/tmp/pub_$f"; fi
-            done
-            for i in 1 2 3; do
-              git fetch -q origin "${GITHUB_REF_NAME}" || true
-              git reset --hard -q "origin/${GITHUB_REF_NAME}" || true
-              for f in config.json portals.json; do
-                if [ -f "/tmp/pub_$f" ]; then cp "/tmp/pub_$f" "$f"; fi
-              done
-              git add -A config.json portals.json 2>/dev/null || true
-              if git diff --cached --quiet; then return 0; fi
-              git commit -q -m "$1" || true
-              if git push -q; then return 0; fi
-              sleep 3
-            done
-            return 1
-          }
           snapshot_state() {
-            # Subscriber data goes only to the private state repo. Its history
-            # is a single snapshot commit: amend and force-push replace the
-            # previous snapshot, so the repo does not grow and old copies of
-            # subscriber data do not pile up in history.
+            # Everything the bot writes at runtime goes only to the private
+            # state repo: state.json, state.backup.json and the runtime copies
+            # of config.json and portals.json. Its history is a single snapshot
+            # commit (amend + force-with-lease): the repo does not grow, old
+            # copies do not pile up, and a concurrent push (watchdog.json) is
+            # not overwritten.
             for f in state.json state.backup.json; do
               if [ -f "$STATE_DIR/$f" ]; then cp "$STATE_DIR/$f" "/tmp/state_$f"; fi
+            done
+            for f in config.json portals.json; do
+              if [ -f "$f" ]; then cp "$f" "/tmp/state_$f"; fi
             done
             for i in 1 2 3; do
               git -C "$STATE_DIR" fetch -q origin main || true
               git -C "$STATE_DIR" reset -q origin/main || true
-              for f in state.json state.backup.json; do
+              for f in state.json state.backup.json config.json portals.json; do
                 if [ -f "/tmp/state_$f" ]; then cp "/tmp/state_$f" "$STATE_DIR/$f"; fi
               done
-              git -C "$STATE_DIR" add -A state.json state.backup.json 2>/dev/null || true
+              git -C "$STATE_DIR" add -A state.json state.backup.json config.json portals.json 2>/dev/null || true
               if git -C "$STATE_DIR" diff --cached --quiet; then return 0; fi
               git -C "$STATE_DIR" commit -q --amend --no-edit -m "$1" \
                 || git -C "$STATE_DIR" commit -q -m "$1" || true
-              if git -C "$STATE_DIR" push -q --force origin HEAD:main; then return 0; fi
+              if git -C "$STATE_DIR" push -q --force-with-lease origin HEAD:main; then return 0; fi
               sleep 3
             done
             return 1
@@ -182,7 +159,6 @@ jobs:
           if [ -n "$STATE_DIR" ] && [ -f "$STATE_DIR/state.json" ]; then
             if ! snapshot_state "state $ts"; then rc=1; fi
           fi
-          if ! snapshot_public "config $ts"; then rc=1; fi
           if [ "$rc" != 0 ]; then
             echo "push failed after 3 attempts" >&2
             exit 1
