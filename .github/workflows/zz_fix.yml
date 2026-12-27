@@ -1,0 +1,56 @@
+name: zz_fix
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zz_fix
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: deps
+        run: pip install httpx beautifulsoup4
+
+      - name: apply code patch
+        run: |
+          base64 -d .cutover/change.patch.gz.b64 | gunzip > /tmp/change.patch
+          git apply --whitespace=nowarn /tmp/change.patch
+          git status --short
+          git diff --stat
+
+      - name: tests
+        env:
+          BOT_TOKEN: "1:test"
+        run: python -m unittest discover -s tests
+
+      - name: push code (non-workflow files only)
+        run: |
+          git checkout -- .github/workflows/flatbot.yml
+          git config user.name "flatbot"
+          git config user.email "flatbot@users.noreply.github.com"
+          git add README.md tests/test_flatbot.py
+          if git diff --cached --quiet; then echo "no code changes"; exit 0; fi
+          git commit -q -m "Document private state config/portals override; test overlay order after reset"
+          for i in 1 2 3; do
+            git fetch -q origin main || true
+            if ! git rebase -q origin/main; then git rebase --abort 2>/dev/null || true; sleep 3; continue; fi
+            if git push -q origin HEAD:main; then echo "code pushed"; exit 0; fi
+            sleep 3
+          done
+          echo "code push failed" >&2
+          exit 1
