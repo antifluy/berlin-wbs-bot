@@ -7,6 +7,11 @@ on:
     # one ends instead of waiting for the next hourly cron.
     - cron: "*/10 * * * *"
   workflow_dispatch:
+    inputs:
+      chain:
+        description: "Start the next run when this one ends (false = stop the bot)"
+        type: string
+        default: "true"
 
 concurrency:
   group: flatbot
@@ -14,6 +19,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   run:
@@ -54,6 +60,24 @@ jobs:
           git -C "$RUNNER_TEMP/state" config user.email "flatbot@users.noreply.github.com"
           echo "STATE_DIR=$RUNNER_TEMP/state" >> "$GITHUB_ENV"
           python -c 'import json, sys; st = json.load(open(sys.argv[1], encoding="utf-8")); print("state loaded: subs=%d listings=%d" % (len(st.get("subs") or []), len(st.get("listings") or {})))' "$RUNNER_TEMP/state/state.json"
+
+      - name: schedule next run
+        # GitHub cron fires unreliably here, so every run starts the next run
+        # itself. While this run is active, the new run stays pending in the
+        # flatbot concurrency group and starts right after this one ends or is
+        # cancelled. The built-in token may dispatch workflows (actions: write).
+        if: github.event_name != 'workflow_dispatch' || inputs.chain != 'false'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/flatbot.yml/dispatches" \
+            -d '{"ref":"main"}') || code=000
+          echo "early next-run dispatch: HTTP $code"
+          [ "$code" = "204" ]
 
       - name: run
         env:
@@ -115,13 +139,6 @@ jobs:
           done
           wait "$BOT_PID"
 
-      - name: alert on failure
-        if: failure()
-        env:
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-        run: |
-          python flatbot.py --alert "⚠️ Задание flatbot завершилось с ошибкой. Проверь Actions → flatbot." || true
-
       - name: persist state
         if: always()
         run: |
@@ -164,3 +181,31 @@ jobs:
             echo "push failed after 3 attempts" >&2
             exit 1
           fi
+
+      - name: next run
+        # The early dispatch may have failed, or the pending run could have
+        # been replaced. Queue one more run so the bot continues after the
+        # current run ends, even after a failure.
+        if: always() && (github.event_name != 'workflow_dispatch' || inputs.chain != 'false')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in 1 2 3; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/flatbot.yml/dispatches" \
+              -d '{"ref":"main"}') || code=000
+            echo "next-run dispatch: HTTP $code"
+            if [ "$code" = "204" ]; then exit 0; fi
+            sleep 5
+          done
+          echo "next-run dispatch failed" >&2
+          exit 1
+
+      - name: alert on failure
+        if: failure()
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |
+          python flatbot.py --alert "⚠️ Задание flatbot завершилось с ошибкой. Проверь Actions → flatbot." || true

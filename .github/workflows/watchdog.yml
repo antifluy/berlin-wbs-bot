@@ -4,10 +4,15 @@ on:
   schedule:
     - cron: "*/30 * * * *"
   workflow_dispatch:
+    inputs:
+      chain:
+        description: "Start the next run when this one ends (false = stop watchdog)"
+        type: string
+        default: "true"
 
 permissions:
   contents: read
-  actions: read
+  actions: write
 
 concurrency:
   group: watchdog
@@ -16,6 +21,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -71,4 +77,26 @@ jobs:
             sleep 3
           done
           echo "watchdog.json push failed" >&2
+          exit 1
+
+      - name: next watchdog
+        # GitHub cron fires unreliably here, so watchdog starts the next run
+        # itself. It waits about 27 minutes first, so checks repeat roughly
+        # every 30 minutes like the old schedule.
+        if: always() && (github.event_name != 'workflow_dispatch' || inputs.chain != 'false')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sleep 1650
+          for i in 1 2 3; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/watchdog.yml/dispatches" \
+              -d '{"ref":"main"}') || code=000
+            echo "next-watchdog dispatch: HTTP $code"
+            if [ "$code" = "204" ]; then exit 0; fi
+            sleep 5
+          done
+          echo "next-watchdog dispatch failed" >&2
           exit 1
