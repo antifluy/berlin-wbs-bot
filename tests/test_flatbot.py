@@ -673,6 +673,17 @@ class WorkflowPrivateStateTests(unittest.TestCase):
         self.assertEqual(yml.count("--force-with-lease"), 2)
         self.assertIn("config.json portals.json", yml)
 
+    def test_flatbot_applies_state_config_after_public_reset(self):
+        yml = self.read("flatbot.yml")
+        run_part = yml[yml.index("      - name: run\n"):
+                       yml.index("      - name: alert on failure\n")]
+        reset_pos = run_part.index(
+            'git reset --hard -q "origin/${GITHUB_REF_NAME}"')
+        copy_pos = run_part.index(
+            'if [ -f "$STATE_DIR/$f" ]; then cp "$STATE_DIR/$f" "$f"; fi')
+        self.assertLess(reset_pos, copy_pos)
+        self.assertNotIn('cp "$RUNNER_TEMP/state/$f" "$f"', yml)
+
     def test_watchdog_workflow_keeps_watchdog_json_in_state_repo(self):
         yml = self.read("watchdog.yml")
         self.assertNotIn("git pull --rebase --autostash", yml)
