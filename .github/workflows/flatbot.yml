@@ -38,7 +38,7 @@ jobs:
           python-version: "3.12"
 
       - name: deps
-        run: |
+        run: |-
           pip install -r requirements.txt
           python -m playwright install --with-deps chromium
 
@@ -46,7 +46,7 @@ jobs:
         env:
           STATE_DEPLOY_KEY: ${{ secrets.STATE_DEPLOY_KEY }}
           STATE_REPO: antifluy/berlin-wbs-bot-state
-        run: |
+        run: |-
           # Subscriber data lives in a private repo; this public repo has code.
           install -m 700 -d "$HOME/.ssh"
           printf '%s\n' "$STATE_DEPLOY_KEY" > "$HOME/.ssh/state_key"
@@ -70,7 +70,7 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
+        run: |-
           code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
@@ -85,7 +85,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
           PORTAL_PW: "1"
           LOOP_MAX_SEC: "19500"
-        run: |
+        run: |-
           git config user.name "flatbot"
           git config user.email "flatbot@users.noreply.github.com"
           # A run queued behind the previous one keeps the old head commit.
@@ -99,36 +99,13 @@ jobs:
           for f in config.json portals.json; do
             if [ -f "$STATE_DIR/$f" ]; then cp "$STATE_DIR/$f" "$f"; fi
           done
-          snapshot_state() {
-            # Everything the bot writes at runtime goes only to the private
-            # state repo: state.json, state.backup.json and the runtime copies
-            # of config.json and portals.json. Its history is a single snapshot
-            # commit (amend + force-with-lease): the repo does not grow, old
-            # copies do not pile up, and a concurrent push (watchdog.json) is
-            # not overwritten.
-            for f in state.json state.backup.json; do
-              if [ -f "$STATE_DIR/$f" ]; then cp "$STATE_DIR/$f" "/tmp/state_$f"; fi
-            done
-            for f in config.json portals.json; do
-              if [ -f "$f" ]; then cp "$f" "/tmp/state_$f"; fi
-            done
-            for i in 1 2 3; do
-              git -C "$STATE_DIR" fetch -q origin main || true
-              git -C "$STATE_DIR" reset -q origin/main || true
-              for f in state.json state.backup.json config.json portals.json; do
-                if [ -f "/tmp/state_$f" ]; then cp "/tmp/state_$f" "$STATE_DIR/$f"; fi
-              done
-              git -C "$STATE_DIR" add -A state.json state.backup.json config.json portals.json 2>/dev/null || true
-              if git -C "$STATE_DIR" diff --cached --quiet; then return 0; fi
-              git -C "$STATE_DIR" commit -q --amend --no-edit -m "$1" \
-                || git -C "$STATE_DIR" commit -q -m "$1" || true
-              if git -C "$STATE_DIR" push -q --force-with-lease origin HEAD:main; then return 0; fi
-              sleep 3
-            done
-            return 1
-          }
+          # Smoke check: a broken commit or broken config must fail here, with
+          # an alert, before the bot starts. load_config() resets bad values
+          # to defaults, so only real code errors stop this step.
+          python -m compileall -q wbsbot portals flatbot.py watchdog.py
+          python -c "import wbsbot.cli, portals; from wbsbot.settings import load_config; load_config(); print('smoke ok')"
           snapshot() {
-            snapshot_state "$1 state" || echo "state snapshot push failed"
+            bash .github/scripts/state_snapshot.sh "$1 state" || echo "state snapshot push failed"
           }
           python flatbot.py --loop &
           BOT_PID=$!
@@ -141,41 +118,11 @@ jobs:
 
       - name: persist state
         if: always()
-        run: |
-          git config user.name "flatbot"
-          git config user.email "flatbot@users.noreply.github.com"
-          snapshot_state() {
-            # Everything the bot writes at runtime goes only to the private
-            # state repo: state.json, state.backup.json and the runtime copies
-            # of config.json and portals.json. Its history is a single snapshot
-            # commit (amend + force-with-lease): the repo does not grow, old
-            # copies do not pile up, and a concurrent push (watchdog.json) is
-            # not overwritten.
-            for f in state.json state.backup.json; do
-              if [ -f "$STATE_DIR/$f" ]; then cp "$STATE_DIR/$f" "/tmp/state_$f"; fi
-            done
-            for f in config.json portals.json; do
-              if [ -f "$f" ]; then cp "$f" "/tmp/state_$f"; fi
-            done
-            for i in 1 2 3; do
-              git -C "$STATE_DIR" fetch -q origin main || true
-              git -C "$STATE_DIR" reset -q origin/main || true
-              for f in state.json state.backup.json config.json portals.json; do
-                if [ -f "/tmp/state_$f" ]; then cp "/tmp/state_$f" "$STATE_DIR/$f"; fi
-              done
-              git -C "$STATE_DIR" add -A state.json state.backup.json config.json portals.json 2>/dev/null || true
-              if git -C "$STATE_DIR" diff --cached --quiet; then return 0; fi
-              git -C "$STATE_DIR" commit -q --amend --no-edit -m "$1" \
-                || git -C "$STATE_DIR" commit -q -m "$1" || true
-              if git -C "$STATE_DIR" push -q --force-with-lease origin HEAD:main; then return 0; fi
-              sleep 3
-            done
-            return 1
-          }
+        run: |-
           rc=0
           ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           if [ -n "$STATE_DIR" ] && [ -f "$STATE_DIR/state.json" ]; then
-            if ! snapshot_state "state $ts"; then rc=1; fi
+            if ! bash .github/scripts/state_snapshot.sh "state $ts"; then rc=1; fi
           fi
           if [ "$rc" != 0 ]; then
             echo "push failed after 3 attempts" >&2
@@ -189,7 +136,7 @@ jobs:
         if: always() && (github.event_name != 'workflow_dispatch' || inputs.chain != 'false')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
+        run: |-
           for i in 1 2 3; do
             code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
               -H "Authorization: Bearer $GH_TOKEN" \
@@ -207,5 +154,5 @@ jobs:
         if: failure()
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-        run: |
+        run: |-
           python flatbot.py --alert "⚠️ Задание flatbot завершилось с ошибкой. Проверь Actions → flatbot." || true
