@@ -52,11 +52,6 @@ jobs:
           git clone -q "git@github.com:${STATE_REPO}.git" "$RUNNER_TEMP/state"
           git -C "$RUNNER_TEMP/state" config user.name "flatbot"
           git -C "$RUNNER_TEMP/state" config user.email "flatbot@users.noreply.github.com"
-          # Runtime-changed settings live in the private state repo too; take
-          # them over the public defaults before the bot starts.
-          for f in config.json portals.json; do
-            if [ -f "$RUNNER_TEMP/state/$f" ]; then cp "$RUNNER_TEMP/state/$f" "$f"; fi
-          done
           echo "STATE_DIR=$RUNNER_TEMP/state" >> "$GITHUB_ENV"
           python -c 'import json, sys; st = json.load(open(sys.argv[1], encoding="utf-8")); print("state loaded: subs=%d listings=%d" % (len(st.get("subs") or []), len(st.get("listings") or {})))' "$RUNNER_TEMP/state/state.json"
 
@@ -74,6 +69,12 @@ jobs:
           # on old portals/config and its pushes conflict with newer commits.
           git fetch -q origin "${GITHUB_REF_NAME}" || true
           git reset --hard -q "origin/${GITHUB_REF_NAME}" || true
+          # The reset above restores public config.json / portals.json. Take the
+          # runtime copies from the private state repo only after it, otherwise
+          # settings changed through the bot would be lost.
+          for f in config.json portals.json; do
+            if [ -f "$STATE_DIR/$f" ]; then cp "$STATE_DIR/$f" "$f"; fi
+          done
           snapshot_state() {
             # Everything the bot writes at runtime goes only to the private
             # state repo: state.json, state.backup.json and the runtime copies
