@@ -644,6 +644,43 @@ class StateDirTests(unittest.TestCase):
         self.assertIn(str(Path(d) / "state.json"), out)
         self.assertIn(str(Path(d) / "state.backup.json"), out)
 
+    def test_watchdog_alert_path_uses_state_dir(self):
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(os.environ, BOT_TOKEN="1:test", STATE_DIR=d)
+            out = subprocess.run(
+                [sys.executable, "-c",
+                 "import watchdog; print(watchdog.ALERT_PATH)"],
+                cwd=str(ROOT), env=env, capture_output=True, text=True,
+                check=True).stdout
+        self.assertIn(str(Path(d) / "watchdog.json"), out)
+
+
+class WorkflowPrivateStateTests(unittest.TestCase):
+    """Public main must not change while the bot or watchdog runs: everything
+    written at runtime goes to the private state repo only."""
+
+    def read(self, name):
+        return (ROOT / ".github" / "workflows" / name).read_text(
+            encoding="utf-8")
+
+    def test_flatbot_workflow_never_pushes_to_public_repo(self):
+        yml = self.read("flatbot.yml")
+        self.assertNotIn("snapshot_public", yml)
+        self.assertNotIn("git push -q;", yml)
+        self.assertNotIn("contents: write", yml)
+        self.assertEqual(yml.count("--force-with-lease"), 2)
+        self.assertIn("config.json portals.json", yml)
+
+    def test_watchdog_workflow_keeps_watchdog_json_in_state_repo(self):
+        yml = self.read("watchdog.yml")
+        self.assertNotIn("git pull --rebase --autostash", yml)
+        self.assertNotIn("if git push -q; then", yml)
+        self.assertNotIn("contents: write", yml)
+        self.assertIn('git -C "$STATE_DIR" add -A watchdog.json', yml)
+        self.assertIn("--force-with-lease", yml)
+
 
 if __name__ == "__main__":
     unittest.main()

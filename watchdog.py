@@ -6,7 +6,8 @@ Alive = a flatbot workflow run is in progress/queued OR the last run in
 state.json is fresh. The GitHub API check avoids false alarms while a job is
 running and has not committed its state yet.
 
-Subscriber data lives in STATE_DIR (the private state repo in Actions).
+Subscriber data and watchdog.json (alert cooldown) live in STATE_DIR (the
+private state repo in Actions), so a run never changes the public repo.
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ import httpx
 ROOT = Path(__file__).resolve().parent
 STATE_DIR = Path(os.environ.get("STATE_DIR") or ROOT)
 STATE_PATH = STATE_DIR / "state.json"
-ALERT_PATH = ROOT / "watchdog.json"
+ALERT_PATH = STATE_DIR / "watchdog.json"
 
 REPO = os.environ.get("GITHUB_REPOSITORY") or "antifluy/berlin-wbs-bot"
 RUNS_URL = f"https://api.github.com/repos/{REPO}/actions/workflows/flatbot.yml/runs"

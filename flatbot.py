@@ -221,7 +221,8 @@ def load_config() -> dict:
 
 def save_config(cfg: dict):
     """Write user settings to config.json. The env BOT_TOKEN is never written,
-    otherwise a /set command would commit the token to the public repo."""
+    so /set never stores the token in config.json (the file lives in the
+    private state repo at runtime)."""
     out = {k: v for k, v in cfg.items() if k != "bot_token"}
     disk_token = ""
     if CONFIG_PATH.exists():
