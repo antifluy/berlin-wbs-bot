@@ -121,6 +121,45 @@ class DigestTests(BotCase):
         st = mkst(users=())
         self.assertEqual(asyncio.run(maybe_send_daily(None, self.cfg, st)), 0)
 
+    def test_daily_summary_marks_day_only_after_successful_send(self):
+        now = datetime.now(BERLIN_TZ)
+        day = now.strftime("%Y-%m-%d")
+        st = mkst(day_stats={day: {"new": 1}})
+        row = self._row(added=int(time.time()))
+        st["listings"][row["key"]] = row
+        for uid in ("222",):
+            st["users"][uid]["daily_summary_hour"] = 0
+        st["users"]["111"]["daily_summary_hour"] = -1
+
+        async def failing_send(http, cfg, cid, text, reply_markup=None):
+            return False
+
+        with mock.patch.object(digest_mod, "send", failing_send):
+            n = asyncio.run(maybe_send_daily(None, self.cfg, st))
+        self.assertEqual(n, 0)
+        self.assertIsNone(st["users"]["222"].get("summary_day"))
+        # Next attempt after a successful send marks the day.
+        n = asyncio.run(maybe_send_daily(None, self.cfg, st))
+        self.assertEqual(n, 1)
+        self.assertEqual(st["users"]["222"].get("summary_day"), day)
+
+    def test_reminders_mark_only_after_successful_send(self):
+        st = mkst()
+        old = int(time.time()) - 13 * 3600
+        row = self._row(added=old)
+        st["listings"][row["key"]] = row
+
+        async def failing_send(http, cfg, cid, text, reply_markup=None):
+            return False
+
+        with mock.patch.object(digest_mod, "send", failing_send):
+            n = asyncio.run(maybe_send_reminders(None, self.cfg, st))
+        self.assertEqual(n, 0)
+        self.assertFalse(any((st.get("reminded_by_user") or {}).values()))
+        n = asyncio.run(maybe_send_reminders(None, self.cfg, st))
+        self.assertEqual(n, 2)
+        self.assertEqual(set(st["reminded_by_user"]), {"111", "222"})
+
 
 if __name__ == "__main__":
     unittest.main()

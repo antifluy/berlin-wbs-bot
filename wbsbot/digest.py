@@ -73,13 +73,15 @@ async def maybe_send_reminders(http, cfg, st) -> int:
             ads = _to_ads([r])
             if not ads:
                 continue
+            text = ("⏰ <b>Напоминание:</b> квартира ещё в списке, а ты не отметил заявку.\n\n"
+                    + render(ads[0], cfg=ucfg))
+            ok = await send(http, cfg, cid, text,
+                            reply_markup=_page_keyboard([key], chat_id=cid, st=st))
+            if not ok:
+                continue
             reminded[key] = now
             sent_here += 1
             n += 1
-            text = ("⏰ <b>Напоминание:</b> квартира ещё в списке, а ты не отметил заявку.\n\n"
-                    + render(ads[0], cfg=ucfg))
-            await send(http, cfg, cid, text,
-                       reply_markup=_page_keyboard([key], chat_id=cid, st=st))
             await asyncio.sleep(0.4)
     if n:
         log.info("apply reminders sent: %d", n)
@@ -107,7 +109,6 @@ async def maybe_send_daily(http, cfg, st) -> int:
         unode = st.setdefault("users", {}).setdefault(str(chat_id), {})
         if unode.get("summary_day") == day:
             continue
-        unode["summary_day"] = day
         active = _user_catalog(st, ucfg, chat_id)
         lines = [
             f"📊 <b>Итог дня</b> ({now.strftime('%d.%m')})",
@@ -136,7 +137,10 @@ async def maybe_send_daily(http, cfg, st) -> int:
                 if head:
                     row += f" — {html.escape(head)}"
                 lines.append(row)
-        await send(http, cfg, chat_id, "\n".join(lines))
+        ok = await send(http, cfg, chat_id, "\n".join(lines))
+        if not ok:
+            continue
+        unode["summary_day"] = day
         await asyncio.sleep(0.4)
         n += 1
     if n:
