@@ -1,5 +1,6 @@
-"""one_pass and the long loop: errors never stop the bot, state is saved."""
+"""The long loop: errors never stop the bot, state is saved, stalls exit."""
 import asyncio
+import time as _realtime
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -7,7 +8,7 @@ from unittest import mock
 import portals
 import wbsbot.runtime as runtime
 from support import mkcfg, mkst
-from wbsbot.runtime import loop_mode, one_pass
+from wbsbot.runtime import _start_stall_watchdog, loop_mode
 
 
 class FakeAsyncClient:
@@ -27,6 +28,10 @@ class FakeTime:
 
     def time(self):
         return self.now
+
+    @staticmethod
+    def monotonic():
+        return _realtime.monotonic()
 
 
 class RuntimeBase(unittest.TestCase):
@@ -100,53 +105,44 @@ class RuntimeBase(unittest.TestCase):
         return 0
 
 
-class OnePassTests(RuntimeBase):
-    def test_one_pass_runs_cycle_for_active_users(self):
-        asyncio.run(one_pass())
-        self.assertEqual(len(self.cycle_calls), 1)
-        self.assertEqual(len(self.reminder_calls), 1)
-        self.assertTrue(self.saved)
-        self.assertEqual(self.st["last_run"], 1_000_000)
-        self.assertEqual(len(self.size_calls), 1)
+class StallWatchdogTests(unittest.TestCase):
+    def test_fires_and_exits_when_loop_stops_ticking(self):
+        calls = []
 
-    def test_one_pass_skips_cycle_when_all_paused(self):
-        for uid in ("111", "222"):
-            self.st["users"][uid]["paused"] = True
-        asyncio.run(one_pass())
-        self.assertEqual(self.cycle_calls, [])
-        self.assertEqual(self.saved[-1]["last_run"], 1_000_000)
-        self.assertEqual(len(self.size_calls), 1)
+        def wait(_interval):
+            if calls:
+                return True
+            _realtime.sleep(0.002)
+            return False
 
-    def test_one_pass_forced_cycle_when_all_paused(self):
-        for uid in ("111", "222"):
-            self.st["users"][uid]["paused"] = True
+        with mock.patch.object(runtime.os, "_exit",
+                               lambda code: calls.append(("exit", code))):
+            stop = _start_stall_watchdog(
+                [0.0], limit=10, clock=lambda: 11.0,
+                on_stall=lambda: calls.append(("stall",)),
+                wait=wait, interval=0.001)
+            stop.thread.join(2)
+            stop.set()
+        self.assertEqual(calls[0], ("stall",))
+        self.assertEqual(calls[1], ("exit", 3))
 
-        async def poll(http, cfg, st, wait=0):
-            return True
+    def test_does_not_fire_while_loop_ticks(self):
+        calls = []
+        checks = iter([False, False, False, True])
 
-        self.poll_impl = poll
-        asyncio.run(one_pass())
-        self.assertEqual(len(self.cycle_calls), 1)
-        self.assertEqual(len(self.reminder_calls), 1)
+        def wait(_interval):
+            _realtime.sleep(0.001)
+            return next(checks, True)
 
-    def test_one_pass_survives_reminder_and_size_errors(self):
-        async def bad_reminders(http, cfg, st):
-            raise RuntimeError("reminders down")
-
-        async def bad_size(http, cfg, st):
-            raise RuntimeError("stat down")
-
-        self.reminders_impl = bad_reminders
-        self.size_impl = bad_size
-        with self.assertLogs("flatbot", level="ERROR") as logs:
-            asyncio.run(one_pass())
-        text = "\n".join(logs.output)
-        self.assertIn("reminders failed", text)
-        self.assertIn("state size check failed", text)
-        self.assertIn("reminders down", text)
-        self.assertIn("stat down", text)
-        self.assertEqual(len(self.cycle_calls), 1)
-        self.assertTrue(self.saved)
+        with mock.patch.object(runtime.os, "_exit",
+                               lambda code: calls.append(("exit", code))):
+            stop = _start_stall_watchdog(
+                [0.0], limit=10, clock=lambda: 1.0,
+                on_stall=lambda: calls.append(("stall",)),
+                wait=wait, interval=0.001)
+            stop.thread.join(2)
+            stop.set()
+        self.assertEqual(calls, [])
 
 
 class LoopTests(RuntimeBase):
@@ -172,7 +168,8 @@ class LoopTests(RuntimeBase):
         self.assertGreaterEqual(len(self.cycle_calls), 1)
         self.assertTrue(self.saved)
         self.assertGreater(self.st["offset"], 0)
-        self.assertEqual(len(self.size_calls), len(self.saved))
+        self.assertIn("heartbeat", self.st)
+        self.assertGreaterEqual(len(self.size_calls), 1)
 
     def test_loop_survives_poll_and_cycle_errors(self):
         poll_calls = []
@@ -198,7 +195,23 @@ class LoopTests(RuntimeBase):
         self.assertIn("cycle failed", text)
         self.assertIn("cycle boom", text)
         self.assertTrue(self.saved)
-        self.assertEqual(len(self.size_calls), len(self.saved))
+        self.assertGreaterEqual(len(self.size_calls), 1)
+
+    def test_loop_saves_state_when_offset_changes(self):
+        calls = []
+
+        async def poll(http, cfg, st, wait=0):
+            calls.append(1)
+            await asyncio.sleep(0)
+            self.clock.now += 5
+            if len(calls) == 2:
+                st["offset"] = 4242
+            return False
+
+        self.poll_impl = poll
+        asyncio.run(loop_mode())
+        self.assertTrue(any(st.get("offset") == 4242
+                            for st in self.saved))
 
     def test_loop_priority_users_get_cycle_within_a_minute(self):
         for uid in ("111", "222"):
@@ -255,6 +268,7 @@ class LoopTests(RuntimeBase):
         self.assertEqual(len(self.cycle_calls), 1)
         self.assertTrue(self.saved)
         self.assertEqual(self.st["last_run"], 1_000_035)
+        self.assertIn("heartbeat", self.st)
 
 
 if __name__ == "__main__":
