@@ -70,6 +70,45 @@ class AlertTests(BotCase):
                                                 key="other", cooldown=3600)), 1)
         self.assertEqual(len(self.sent), 3)
 
+    def test_cooldown_starts_only_after_successful_send(self):
+        async def failing_send(http, cfg, cid, text, reply_markup=None):
+            return False
+
+        st = mkst(users=(111,), owner_id=111)
+        with mock.patch.object(health_mod, "send", failing_send):
+            n = asyncio.run(send_alert(None, self.cfg, st, "a", key="k",
+                                       cooldown=3600))
+        self.assertEqual(n, 0)
+        self.assertNotIn("k", st.get("alerts") or {})
+        # The failed send did not start the cooldown: next attempt goes out.
+        n = asyncio.run(send_alert(None, self.cfg, st, "a", key="k",
+                                   cooldown=3600))
+        self.assertEqual(n, 1)
+        self.assertEqual(st["alerts"]["k"], int(FakeClock.NOW))
+
+    def test_send_owner_env_fallback(self):
+        st = mkst(users=(111, 222), owner_id=111)
+        with mock.patch.dict(os.environ, {"OWNER_ID": "999"}):
+            n = asyncio.run(send_owner(None, self.cfg, st, "hi"))
+        self.assertEqual(n, 2)
+        self.assertEqual([c for c, _, _ in self.sent], [111, 999])
+
+    def test_send_alert_env_owner_fallback(self):
+        st = mkst(users=(111, 222), owner_id=111)
+        with mock.patch.dict(os.environ, {"OWNER_ID": "999"}):
+            n = asyncio.run(send_alert(None, self.cfg, st, "text", key="k",
+                                       cooldown=60))
+        self.assertEqual(n, 2)
+        self.assertEqual([c for c, _, _ in self.sent], [111, 999])
+        # No owner in state: env OWNER_IDS alone gets the alert.
+        self.sent.clear()
+        st = mkst(users=(111, 222))
+        with mock.patch.dict(os.environ, {"OWNER_IDS": "888,999"}):
+            n = asyncio.run(send_alert(None, self.cfg, st, "text", key="k",
+                                       cooldown=60))
+        self.assertEqual(n, 2)
+        self.assertEqual([c for c, _, _ in self.sent], [888, 999])
+
     def test_send_owner_only(self):
         st = mkst(users=(111, 222), owner_id=111)
         n = asyncio.run(send_owner(None, self.cfg, st, "hi"))

@@ -67,14 +67,34 @@ class MarkTests(BotCase):
                   "https://www.degewo.de/x/rem")
         st["listings"][ad.key] = row_of(ad, added=10)
         st["seen"][ad.key] = 10
+        # One missing scan is not enough: a partial page read must not hide it.
         pushed = asyncio.run(_mark_removed(None, self.cfg, st, "degewo", [],
                                            3, portals.NULL_DL))
+        self.assertNotIn("removed", st["listings"][ad.key])
+        self.assertEqual(st["listings"][ad.key].get("miss"), 1)
+        uc = user_cfg(st, self.cfg, 222)
+        self.assertEqual(len(_user_catalog(st, uc, 222)), 1)
+        # PORTAL_MISS_LIMIT scans in a row without the ad: removed.
+        pushed = asyncio.run(_mark_removed(None, self.cfg, st, "degewo", [],
+                                           pushed, portals.NULL_DL))
         self.assertTrue(st["listings"][ad.key].get("removed"))
         self.assertEqual(self.orq, [])
         self.assertEqual(self.sent, [])
         self.assertEqual(pushed, 3)
-        uc = user_cfg(st, self.cfg, 222)
         self.assertEqual(_user_catalog(st, uc, 222), [])
+
+    def test_removed_miss_counter_resets_when_ad_returns(self):
+        st = mkst()
+        ad = mkad("portal:degewo:back", "degewo",
+                  "https://www.degewo.de/x/back")
+        st["listings"][ad.key] = row_of(ad, added=10)
+        asyncio.run(_mark_removed(None, self.cfg, st, "degewo", [], 0,
+                                  portals.NULL_DL))
+        self.assertEqual(st["listings"][ad.key].get("miss"), 1)
+        asyncio.run(_mark_removed(None, self.cfg, st, "degewo", [ad], 0,
+                                  portals.NULL_DL))
+        self.assertEqual(st["listings"][ad.key].get("miss"), 0)
+        self.assertNotIn("removed", st["listings"][ad.key])
 
 
 if __name__ == "__main__":
