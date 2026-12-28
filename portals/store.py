@@ -129,14 +129,94 @@ class NullDeadline:
 NULL_DL = NullDeadline()
 
 
+KINDS = ("html", "json", "auto", "pw", "next")
+
+
 def load() -> dict:
     if not PORTALS_PATH.exists():
         return {}
     try:
-        return json.loads(PORTALS_PATH.read_text(encoding="utf-8")).get("portals") or {}
-    except json.JSONDecodeError as exc:
+        raw = json.loads(PORTALS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
         log.warning("portals.json broken: %s", exc)
         return {}
+    data = raw.get("portals") if isinstance(raw, dict) else None
+    if not isinstance(data, dict):
+        log.warning("portals.json: 'portals' must be an object; ignored")
+        return {}
+    out = {}
+    for name, conf in data.items():
+        if isinstance(conf, dict):
+            out[str(name)] = conf
+        else:
+            log.warning("portals.json: portal %r is not an object; skipped", name)
+    return out
+
+
+def config_problems(data: dict | None = None) -> list[str]:
+    """Check the structure of portals.json; return human-readable problems."""
+    if data is None:
+        if not PORTALS_PATH.exists():
+            return ["portals.json is missing"]
+        try:
+            raw = json.loads(PORTALS_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return [f"portals.json unreadable: {exc}"]
+        if not isinstance(raw, dict) or not isinstance(raw.get("portals"), dict):
+            return ["portals.json: 'portals' must be an object"]
+        portals_data = raw["portals"]
+    else:
+        portals_data = data
+    if not isinstance(portals_data, dict):
+        return ["portals.json: 'portals' must be an object"]
+    problems: list[str] = []
+    for name in sorted(portals_data):
+        p = portals_data[name]
+        if not isinstance(p, dict):
+            problems.append(f"{name}: portal settings must be an object")
+            continue
+        if not isinstance(p.get("enabled", False), bool):
+            problems.append(f"{name}: enabled must be true or false")
+        kind = p.get("kind", "html")
+        if kind not in KINDS:
+            problems.append(f"{name}: kind must be one of {', '.join(KINDS)}")
+        pages = p.get("pages", 1)
+        if (isinstance(pages, bool) or not isinstance(pages, int)
+                or not (1 <= pages <= 20)):
+            problems.append(f"{name}: pages must be an integer 1..20")
+        if "url" in p and not isinstance(p["url"], str):
+            problems.append(f"{name}: url must be a string")
+        cands = p.get("url_candidates", [])
+        if not isinstance(cands, list) or any(not isinstance(u, str) for u in cands):
+            problems.append(f"{name}: url_candidates must be a list of strings")
+        for key in ("href_re", "ignore_href_re", "id_re"):
+            pattern = p.get(key)
+            if pattern in (None, ""):
+                continue
+            if not isinstance(pattern, str):
+                problems.append(f"{name}: {key} must be a string")
+                continue
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                problems.append(f"{name}: {key} is not a valid regex ({exc})")
+        for key in ("map", "headers", "post_json"):
+            if key in p and not isinstance(p[key], dict):
+                problems.append(f"{name}: {key} must be an object")
+        for key in ("body_extra", "skip_flags"):
+            val = p.get(key, [])
+            if not isinstance(val, list) or any(not isinstance(x, str) for x in val):
+                problems.append(f"{name}: {key} must be a list of strings")
+        if p.get("enabled") is True:
+            has_url = bool(p.get("url")) or bool(cands)
+            has_home = bool(p.get("home")) or bool(p.get("discover_from"))
+            if not (has_url or has_home):
+                problems.append(f"{name}: enabled portal needs url, url_candidates or home")
+            if kind in ("json", "next") and not isinstance(p.get("map"), dict):
+                problems.append(f"{name}: kind {kind} needs a map object")
+            if kind in ("html", "auto", "pw") and not str(p.get("card") or "").strip():
+                problems.append(f"{name}: kind {kind} needs a card selector")
+    return problems
 
 
 def save(data: dict):

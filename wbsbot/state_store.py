@@ -4,11 +4,15 @@ from __future__ import annotations
 import json
 import portals
 import re
+import subprocess
 import time
 
 from .dedup import _canon_url, _fp_key
 from .geo import _to_ads
-from .settings import GEO_KEEP_DAYS, MAX_LISTINGS, MAX_SEEN, STATE_BACKUP_PATH, STATE_KEEP_DAYS, STATE_PATH, log
+from .settings import (GEO_KEEP_DAYS, MAX_LISTINGS, MAX_SEEN, ROOT, STATE_BACKUP_PATH,
+                       STATE_DIR, STATE_KEEP_DAYS, STATE_PATH, WBS_CACHE_MAX,
+                       WBS_KEEP_DAYS, log)
+from .state_sanitize import sanitize_state, to_int
 
 
 def _read_state_file(path) -> dict:
@@ -33,75 +37,12 @@ def load_state() -> dict:
             except (json.JSONDecodeError, OSError, ValueError) as exc2:
                 log.warning("state backup unreadable (%s), starting empty", exc2)
                 st = {}
-    st.setdefault("seen", {})
-    st.setdefault("subs", [])
-    st.setdefault("offset", 0)
-    st.setdefault("paused", False)
-    st.setdefault("portal_stats", {})
-    st.setdefault("portal_toggles", {})
-    st.setdefault("portal_urls", {})
-    st.setdefault("listings", {})
-    st.setdefault("wbs_cache", {})
-    st.setdefault("warm_cache", {})
-    st.setdefault("outbox", [])
-    st.setdefault("ibw_full_ts", 0)
-    st.setdefault("geo_cache", {})
-    st.setdefault("alerts", {})
-    st.setdefault("hidden", {})
-    st.setdefault("users", {})
-    st.setdefault("hidden_by_user", {})
-    st.setdefault("applied_by_user", {})
-    st.setdefault("reminded_by_user", {})
-    st.setdefault("owner_id", None)
-    st.setdefault("last_catalog_count", 0)
-    st.setdefault("source_stats", {})
-    st.setdefault("day_stats", {})
-    st.setdefault("daily_summary_day", "")
-    st.setdefault("last_run", 0)
-    st.setdefault("next_cycle_at", 0)
-    if not isinstance(st["seen"], dict):
-        st["seen"] = {}
-    if not isinstance(st["listings"], dict):
-        st["listings"] = {}
-    if not isinstance(st["wbs_cache"], dict):
-        st["wbs_cache"] = {}
-    if not isinstance(st["warm_cache"], dict):
-        st["warm_cache"] = {}
-    if not isinstance(st["outbox"], list):
-        st["outbox"] = []
-    if not isinstance(st["geo_cache"], dict):
-        st["geo_cache"] = {}
-    if not isinstance(st["alerts"], dict):
-        st["alerts"] = {}
-    if not isinstance(st["hidden"], dict):
-        st["hidden"] = {}
-    if not isinstance(st["users"], dict):
-        st["users"] = {}
-    if not isinstance(st["hidden_by_user"], dict):
-        st["hidden_by_user"] = {}
-    if not isinstance(st["applied_by_user"], dict):
-        st["applied_by_user"] = {}
-    if not isinstance(st["reminded_by_user"], dict):
-        st["reminded_by_user"] = {}
-    if not isinstance(st["source_stats"], dict):
-        st["source_stats"] = {}
-    if not isinstance(st["day_stats"], dict):
-        st["day_stats"] = {}
-    if not st.get("owner_id") and isinstance(st.get("subs"), list) and st["subs"]:
-        try:
-            st["owner_id"] = int(st["subs"][0])
-        except (TypeError, ValueError) as exc:
-            log.debug("owner_id from first subscriber failed: %s", exc)
+    st = sanitize_state(st)
+    if not st.get("owner_id") and st["subs"]:
+        st["owner_id"] = st["subs"][0]
     if not st.get("subs_healed"):
-        subs = st.get("subs")
-        if not isinstance(subs, list):
-            subs = []
-        known = set()
-        for c in subs:
-            try:
-                known.add(int(c))
-            except (TypeError, ValueError) as exc:
-                log.debug("skip non-numeric subscriber %r: %s", c, exc)
+        subs = st["subs"]
+        known = set(subs)
         restored = 0
         for uid, u in (st.get("users") or {}).items():
             if not isinstance(u, dict) or u.get("unsubscribed"):
@@ -116,7 +57,6 @@ def load_state() -> dict:
                 subs.append(cid)
                 known.add(cid)
                 restored += 1
-        st["subs"] = subs
         st["subs_healed"] = True
         if restored:
             log.info("restored %d subscriber(s) with personal filters", restored)
@@ -203,7 +143,7 @@ def _trim_catalog(st: dict) -> None:
         return
     def rank(kv):
         row = kv[1] if isinstance(kv[1], dict) else {}
-        return (0 if row.get("removed") else 1, int(row.get("ts") or 0))
+        return (0 if row.get("removed") else 1, to_int(row.get("ts")))
     keep = dict(sorted(cat.items(), key=rank, reverse=True)[:MAX_LISTINGS])
     dropped = [row for key, row in cat.items() if key not in keep]
     st["listings"] = keep
@@ -219,20 +159,44 @@ def _trim_catalog(st: dict) -> None:
                 seen.pop(key, None)
 
 
+def _trim_wbs_cache(st: dict, now: int) -> None:
+    """Drop old WBS cache entries and keep the newest WBS_CACHE_MAX ones."""
+    wc = st.get("wbs_cache")
+    if not isinstance(wc, dict):
+        st["wbs_cache"] = {}
+        return
+    cutoff = now - WBS_KEEP_DAYS * 86400
+    kept = []
+    for key, node in wc.items():
+        if not isinstance(node, dict):
+            continue
+        ts = to_int(node.get("ts"))
+        if ts >= cutoff:
+            kept.append((ts, str(key), node))
+    if len(kept) > WBS_CACHE_MAX:
+        kept.sort(key=lambda t: t[0], reverse=True)
+        kept = kept[:WBS_CACHE_MAX]
+    st["wbs_cache"] = {key: node for _, key, node in kept}
+
+
 def save_state(st: dict):
     prune_portal_state(st)
-    cutoff = int(time.time()) - STATE_KEEP_DAYS * 86400
-    seen = {k: v for k, v in list(st["seen"].items()) if int(v) >= cutoff}
+    now = int(time.time())
+    cutoff = now - STATE_KEEP_DAYS * 86400
+    seen = {k: v for k, v in list(st["seen"].items()) if to_int(v) >= cutoff}
     if len(seen) > MAX_SEEN:
-        newest = sorted(seen.items(), key=lambda kv: kv[1], reverse=True)[:MAX_SEEN]
+        newest = sorted(seen.items(), key=lambda kv: to_int(kv[1]),
+                        reverse=True)[:MAX_SEEN]
         seen = dict(newest)
     st["seen"] = seen
     _trim_catalog(st)
+    _trim_wbs_cache(st, now)
     gc = st.get("geo_cache")
     if isinstance(gc, dict):
-        gcut = int(time.time()) - GEO_KEEP_DAYS * 86400
+        gcut = now - GEO_KEEP_DAYS * 86400
         st["geo_cache"] = {k: v for k, v in gc.items()
-                           if int((v or {}).get("ts") or 0) >= gcut}
+                           if isinstance(v, dict)
+                           and to_int(v.get("ts")) >= gcut}
     try:
         if STATE_PATH.exists():
             old_text = STATE_PATH.read_text(encoding="utf-8")
@@ -246,3 +210,15 @@ def save_state(st: dict):
     tmp.write_text(json.dumps(st, ensure_ascii=False, separators=(",", ":")),
                    encoding="utf-8")
     tmp.replace(STATE_PATH)
+
+
+def last_snapshot_ts() -> int:
+    """Unix time of the last state.json commit in the state repo, 0 = unknown."""
+    try:
+        cwd = STATE_DIR if (STATE_DIR / ".git").exists() else ROOT
+        out = subprocess.run(
+            ["git", "log", "-1", "--format=%ct", "--", "state.json"],
+            cwd=str(cwd), capture_output=True, text=True, timeout=10)
+        return int((out.stdout or "").strip() or 0)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0

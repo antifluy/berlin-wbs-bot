@@ -91,7 +91,7 @@ class DigestTests(BotCase):
     def test_daily_summary_uses_berlin_hour_and_sends_once(self):
         now = datetime.now(BERLIN_TZ)
         day = now.strftime("%Y-%m-%d")
-        st = mkst(day_stats={day: {"new": 3, "removed": 1}})
+        st = mkst(day_stats={day: {"new": 3}})
         row = self._row(added=int(time.time()))
         st["listings"][row["key"]] = row
         for uid in ("111", "222"):
@@ -103,7 +103,7 @@ class DigestTests(BotCase):
         text = self.sent[0][1]
         self.assertIn("Итог дня", text)
         self.assertIn("Новых квартир: 3", text)
-        self.assertIn("Снято с сайта: 1", text)
+        self.assertNotIn("Снято с сайта", text)
         self.assertIn("Wohnung Test", text)
         self.assertEqual(st["users"]["111"]["summary_day"], day)
         n = asyncio.run(maybe_send_daily(None, self.cfg, st))

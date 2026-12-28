@@ -11,6 +11,7 @@ from .catalog import _send_catalog_page, _user_catalog
 from .health import prune_disabled_sources
 from .marks import _is_mark_alias
 from .settings import BERLIN_TZ, SETTABLE, coerce, save_config, set_path
+from .state_store import last_snapshot_ts
 from .telegram import send
 from .users import PER_USER_KEYS, is_owner, save_user_value, user_hidden, user_paused
 from .util import _fmt_age, _real_seen_count, _today_berlin
@@ -37,7 +38,7 @@ async def cmd_set(http, cfg, chat_id: int, rest: str, st: dict | None = None):
         await send(http, cfg, chat_id,
                    f"{key} = {json.dumps(value, ensure_ascii=False)} (только для тебя)")
         return
-    if not is_owner(st, chat_id, cfg):
+    if not is_owner(st or {}, chat_id, cfg):
         await send(http, cfg, chat_id,
                    "Это общая настройка бота — её меняет только владелец.\n"
                    "Личные фильтры меняй кнопкой «⚙️ Фильтры» или /set filters.*")
@@ -129,12 +130,15 @@ async def cmd_status(http, cfg, chat_id: int, st: dict):
         next_txt = "скоро — идёт проверка или она только что закончилась"
     else:
         next_txt = "по расписанию (опрос раз в ~1–2 мин, с приоритетом — чаще)"
+    snap = last_snapshot_ts()
+    snap_txt = _fmt_age(now - snap) + " назад" if snap else "нет данных"
     lines = [
         f"Цикл: {when} ({ago})",
         f"Следующий прогон: {next_txt}",
         "Новые настройки работают со следующего прогона.",
         f"Берлин сейчас: {datetime.now(BERLIN_TZ).strftime('%d.%m %H:%M')}",
         f"Состояние: {'пауза' if user_paused(st, chat_id) else 'работает'}",
+        f"Снимок состояния: {snap_txt}",
         f"Подписчиков: {len(st.get('subs') or [])} · под твои фильтры: {len(active)} · "
         f"всего в базе: {_real_seen_count(st)} · скрыто тобой: {my_hidden}",
     ]
@@ -172,9 +176,7 @@ async def cmd_status(http, cfg, chat_id: int, st: dict):
         lines.append(f"• {n}: {tail}")
     ds = (st.get("day_stats") or {}).get(_today_berlin()) or {}
     lines.append("")
-    lines.append(f"Сегодня: новых {int(ds.get('new') or 0)}, "
-                 f"дешевле {int(ds.get('price_down') or 0)}, "
-                 f"снято {int(ds.get('removed') or 0)}")
+    lines.append(f"Сегодня: новых {int(ds.get('new') or 0)}")
     lines.append("Дневная сводка: " +
                  (f"в {int(cfg.get('daily_summary_hour', 20))}:00 по Берлину"
                   if int(cfg.get("daily_summary_hour", 20)) >= 0

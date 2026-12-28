@@ -10,12 +10,23 @@ class SelfChainTests(unittest.TestCase):
         return (ROOT / ".github" / "workflows" / name).read_text(
             encoding="utf-8")
 
+    def script(self, name):
+        return (ROOT / ".github" / "scripts" / name).read_text(
+            encoding="utf-8")
+
+    def test_dispatch_script_calls_actions_api(self):
+        sh = self.script("dispatch.sh")
+        self.assertIn("/actions/workflows/${workflow}/dispatches", sh)
+        self.assertIn("Authorization: Bearer $GH_TOKEN", sh)
+        self.assertIn('if [ "$code" = "204" ]', sh)
+        self.assertIn("exit 1", sh)
+
     def test_flatbot_dispatches_next_run(self):
         yml = self.read("flatbot.yml")
         self.assertIn("actions: write", yml)
         self.assertNotIn("contents: write", yml)
         self.assertEqual(
-            yml.count("actions/workflows/flatbot.yml/dispatches"), 2)
+            yml.count("bash .github/scripts/dispatch.sh flatbot.yml"), 2)
         self.assertEqual(yml.count("GH_TOKEN: ${{ github.token }}"), 2)
         self.assertIn("inputs.chain != 'false'", yml)
         early = yml.index("      - name: schedule next run\n")
@@ -28,19 +39,25 @@ class SelfChainTests(unittest.TestCase):
         self.assertLess(nxt, alert)
         self.assertIn("if: always()", yml[nxt:alert])
         self.assertIn("continue-on-error: true", yml[early:run])
+        self.assertIn("bash .github/scripts/dispatch.sh flatbot.yml 1 0",
+                      yml[early:run])
+        self.assertIn("bash .github/scripts/dispatch.sh flatbot.yml 3 5",
+                      yml[nxt:alert])
 
     def test_watchdog_chains_itself(self):
         yml = self.read("watchdog.yml")
         self.assertIn("actions: write", yml)
         self.assertNotIn("contents: write", yml)
         self.assertEqual(
-            yml.count("actions/workflows/watchdog.yml/dispatches"), 1)
+            yml.count("bash .github/scripts/dispatch.sh watchdog.yml"), 1)
         self.assertIn("GH_TOKEN: ${{ github.token }}", yml)
         self.assertIn("sleep 1650", yml)
         self.assertIn("inputs.chain != 'false'", yml)
         persist = yml.index("      - name: persist watchdog\n")
         nxt = yml.index("      - name: next watchdog\n")
         self.assertLess(persist, nxt)
+        self.assertLess(yml.index("sleep 1650"),
+                        yml.index("dispatch.sh watchdog.yml"))
 
 
 if __name__ == "__main__":

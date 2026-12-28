@@ -11,6 +11,7 @@ from .cycle import run_cycle
 from .dedup import cleanup_old_duplicates
 from .digest import maybe_send_daily, maybe_send_reminders
 from .handlers import poll_updates
+from .health import check_state_size
 from .logs import setup_logging
 from .marks import attach_mark_aliases
 from .menu_actions import register_commands
@@ -48,6 +49,10 @@ async def one_pass():
             log.info("paused, skipping cycle")
     st["last_run"] = int(t_start)
     save_state(st)
+    try:
+        await check_state_size(http, cfg, st)
+    except Exception:
+        log.exception("state size check failed")
     log.info("run end in %.1fs", time.time() - t_start)
 
 
@@ -122,6 +127,10 @@ async def loop_mode():
                 dirty = True
             if dirty:
                 save_state(st)
+                try:
+                    await check_state_size(http, cfg, st)
+                except Exception:
+                    log.exception("state size check failed")
         # Let a running cycle finish while the HTTP client is still open.
         if cycle_task is not None:
             try:
@@ -129,4 +138,8 @@ async def loop_mode():
             except Exception:
                 log.warning("cycle cut at loop end")
     save_state(st)
+    try:
+        await check_state_size(http, cfg, st)
+    except Exception:
+        log.exception("state size check failed")
     log.info("loop end after %.0fs", time.time() - started)

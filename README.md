@@ -12,46 +12,48 @@ Telegram-бот для поиска съёмных квартир в Берли�
 ## Коротко
 
 - Бот работает 24/7: workflow `flatbot` держит его онлайн до 5,5 часов (`python flatbot.py --loop`), затем сам запускает следующий запуск. Пока текущий работает, следующий ждёт в очереди и стартует сразу после его конца или отмены. GitHub-cron оставлен как резерв.
-- Перед стартом бота workflow делает дымовую проверку: компилирует `wbsbot`, `portals`, `flatbot.py`, `watchdog.py`, импортирует их и загружает `config.json`. Сломанный коммит или конфиг падают сразу, с алертом, а не через 2 часа молчания.
+- Перед стартом бота workflow делает дымовую проверку (`python -m wbsbot.smoke`): компилирует код, загружает `config.json`, проверяет структуру `portals.json` и читает `state.json`. Сломанный коммит, конфиг или `portals.json` падают сразу, с алертом, а не через 2 часа молчания.
 - `state.json` и рабочие копии `config.json` и `portals.json` живут в приватном репозитории `antifluy/berlin-wbs-bot-state`; публичный main во время работы бота не меняется. Снимок состояния сохраняется туда каждые ~2 минуты через `.github/scripts/state_snapshot.sh` (один коммит, `--amend` + `--force-with-lease`).
 - ⚠️ Копии `config.json` и `portals.json` из state перекрывают публичные версии: меняй настройки через бота или правь копии в state. Битые значения в `config.json` бот не роняет: заменяет их значениями по умолчанию и пишет предупреждение в лог. Если `state.json` побился, бот восстанавливает его из `state.backup.json`.
 - Источники: inberlinwohnen, сайты застройщиков (площадки из `portals.json`), Kleinanzeigen, Immowelt, Ohne-Makler. Одна и та же квартира с разных площадок приходит один раз.
-- `watchdog` проверяет бота каждые ~30 минут и пишет подписчикам, если бот молчит больше 2 часов или `state.json` не обновляется больше 30 минут.
+- `watchdog` проверяет бота каждые ~30 минут. Если бот молчит больше 2 часов — пишет всем подписчикам. Если запуск висит больше часа без циклов и `state.json` свежий — отменяет его и запускает `flatbot` заново; если `state.json` не сохраняется больше 30 минут — шлёт технический алерт владельцу. Технические алерты (площадки, каталог, качество данных, размер state, watchdog) приходят только владельцу.
 - Чтобы остановить бота: запусти `flatbot` вручную с `chain = false` и отмени текущий и ожидающий запуски. После правки `.github/workflows/*.yml` отмени текущий и ожидающий запуски и запусти нужный workflow вручную.
 
 ## Структура кода
 
 `flatbot.py` — только точка входа, она вызывает `wbsbot.cli.main()`. Код бота лежит в пакете `wbsbot/` небольшими модулями по темам:
 
-- `settings.py` (пути, константы, `config.json`), `config_check.py` (проверка и сброс битых значений конфига), `state_store.py`, `logs.py`, `util.py`;
+- `settings.py` (пути, константы, `config.json`), `config_check.py` (проверка и сброс битых значений конфига), `state_store.py`, `state_sanitize.py` (чистка мусора внутри `state.json`), `smoke.py` (дымовая проверка перед стартом), `logs.py`, `util.py`;
 - `ads.py`, `sources/` (`ka.py`, `misc.py`, `ibw.py` — площадки), `wbs.py`, `filters.py`, `geo.py`, `dedup.py`, `marks.py`, `users.py`, `keywords.py`;
 - `telegram.py`, `render.py`, `catalog.py`, `digest.py`, `letters.py`, `commands.py`, `admin.py`;
 - `health.py`, `ingest.py`, `cycle.py`, `runtime.py`, `cli.py`;
 - `ui.py`, `menus.py`, `menus_filters.py`, `menu_actions.py`, `callbacks.py` (диспетчер), `callbacks_filters.py` (кнопки фильтров), `callbacks_ads.py` (кнопки объявлений), `handlers.py`.
 
-Парсер площадок застройщиков — пакет `portals/` (`store.py`, `text.py`, `page.py`, `fetch.py`, `api.py`); всё публичное реэкспортируется в `portals/__init__.py`. Резервная проверка молчания — `watchdog.py`. Shell-скрипт снимка состояния — `.github/scripts/state_snapshot.sh`.
+Парсер площадок застройщиков — пакет `portals/` (`store.py`, `text.py`, `page.py`, `fetch.py`, `api.py`); всё публичное реэкспортируется в `portals/__init__.py`. Резервная проверка молчания — `watchdog.py`. Общие shell-скрипты workflow лежат в `.github/scripts/`: `state_clone.sh` (клон приватного репозитория состояния), `state_snapshot.sh` (снимок `state.json`), `dispatch.sh` (запуск следующего workflow), `watchdog_save.sh` (сохранение `watchdog.json`).
 
-Каждый модуль небольшой (до 14 КБ), импорты между модулями обычные (`from .marks import _key_flat_marked`), циклов импортов нет. Правки коммитятся напрямую, без временных workflow.
+Каждый модуль небольшой (до 16 КБ), импорты между модулями обычные (`from .marks import _key_flat_marked`), циклов импортов нет. Правки — через ветку и pull request: проверка `tests` (unittest) должна пройти до слияния в `main`; у владельца репозитория есть обход правила. Workflow-файлы `.github/workflows/*.yml` пушатся только с правами владельца (через приложение/интеграцию GitHub), обычный токен workflow их не меняет.
 
 ## Тесты
 
-В репозитории 156 юнит-тестов (`tests/test_*.py`, без сети и без Telegram; общие помощники и подмена функций — `tests/support.py`):
+В репозитории юнит-тесты (`tests/test_*.py`, без сети и без Telegram; общие помощники и подмена функций — `tests/support.py`):
 
-- кнопки и меню: `test_callbacks.py`, `test_menus.py`, `test_marks.py`, `test_letters.py`, `test_keywords.py`;
+- кнопки и меню: `test_callbacks.py`, `test_menus.py`, `test_marks.py`, `test_letters.py`, `test_keywords.py`, `test_messages.py` (статусы отправки, `tg_call`, outbox);
+- команды: `test_commands.py` (`/set`, `/list`, `/status`, `/portal`, `/admin`, `/start`, `/stop`);
 - фильтры, WBS и карточки: `test_wbs.py`, `test_render.py`, `test_digest.py`, `test_ka.py`;
-- состояние и данные: `test_catalog_trim.py`, `test_state_store.py` (восстановление из бэкапа, обрезка), `test_alive.py`, `test_settings.py` (битый `config.json`);
-- площадки: `test_portals.py` (парсинг, `autodiscover`, `fetch` с повторами, `discover`);
-- цикл и CLI: `test_cycle.py` (сбой площадки или источника не останавливает цикл), `test_cli.py`;
-- надёжность: `test_watchdog.py`, `test_self_chain.py`, `test_workflow_state.py`, `test_workflow_script.py` (скрипт снимка state), `test_logging_privacy.py`, `test_state_dir.py`;
-- структура кода: `test_structure.py` (все модули импортируются, нет циклов, размер до 14 КБ, публичные имена `portals`, `patch_all` не пропускает опечатки).
+- состояние и данные: `test_catalog_trim.py`, `test_state_store.py` (восстановление из бэкапа, обрезка, `wbs_cache`, время снимка), `test_state_sanitize.py` (мусор внутри `state.json`), `test_smoke.py` (дымовая проверка), `test_alive.py`, `test_alerts.py` (алерты только владельцу, cooldown, размер state), `test_settings.py` (битый `config.json`);
+- площадки: `test_portals.py` (парсинг, `autodiscover`, `fetch` с повторами, `discover`), `test_portals_store.py` (`portals.load()` на битом файле, `config_problems`);
+- цикл, сценарии и CLI: `test_cycle.py` (сбой площадки или источника не останавливает цикл), `test_runtime.py` (`one_pass` и длинный цикл, ошибки не роняют бота), `test_scenario.py` (сквозной сценарий: скан → новая квартира → снижение цены → «Скрыть» → снятие → `/list` → возврат), `test_cli.py`;
+- надёжность: `test_watchdog.py` (fresh/active/recent/hung/offline, перезапуск зависшего), `test_self_chain.py`, `test_workflow_state.py`, `test_workflow_script.py` (скрипт снимка state), `test_workflow_helpers.py` (`state_clone.sh`, `dispatch.sh`, `watchdog_save.sh`, `scripts/check.sh`), `test_workflows_yaml.py` (YAML workflow-файлов), `test_logging_privacy.py`, `test_state_dir.py`;
+- структура кода: `test_structure.py` (все модули импортируются, нет циклов, размер до 16 КБ, публичные имена `portals`, `patch_all` не пропускает опечатки).
 
 Локально:
 
 ```
 BOT_TOKEN=1:test python -m unittest discover -s tests -v
+bash scripts/check.sh
 ```
 
-Workflow `tests` запускает их при каждом push и pull request в `wbsbot/**`, `portals/**`, `tests/**`, `.github/scripts/**` и workflow-файлы.
+Workflow `tests` запускает тесты при каждом push и pull request в `wbsbot/**`, `portals/**`, `tests/**`, `scripts/**`, `.github/scripts/**`, workflow-файлы, `flatbot.py`, `watchdog.py`, `config.json`, `portals.json`, `requirements.txt`.
 
 ## Секреты
 

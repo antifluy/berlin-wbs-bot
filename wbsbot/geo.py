@@ -233,5 +233,5 @@ async def _enrich_wbs(http, cfg, st, ad: Ad, dl, budget: list[int]):
     except Exception as exc:
         log.info("wbs enrich failed %s: %s", ad.url, str(exc)[:80])
     cache[ad.url] = {"label": ad.wbs_label, "special": bool(ad.wbs_special),
-                     "wbs": ad.wbs}
+                     "wbs": ad.wbs, "ts": int(time.time())}
     await asyncio.sleep(0.25)

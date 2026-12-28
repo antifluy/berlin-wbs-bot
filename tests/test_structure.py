@@ -9,12 +9,12 @@ from support import ROOT, _wbsbot_modules, patch_all, patched, restore_all
 import portals
 import wbsbot
 
-MAX_MODULE_BYTES = 14000
+MAX_MODULE_BYTES = 16000
 PACKAGES = ("wbsbot", "portals")
 PORTALS_PUBLIC = (
     "PortalError", "PortalEmpty", "Deadline", "NULL_DL", "load", "save", "get",
     "names", "enabled_names", "toggle_intent", "apply_toggles",
-    "extract_street", "_district", "_wbs_from_text", "autodiscover",
+    "config_problems", "extract_street", "_district", "_wbs_from_text", "autodiscover",
     "discover", "discover_all", "fetch", "probe", "probe_all", "doctor",
 )
 

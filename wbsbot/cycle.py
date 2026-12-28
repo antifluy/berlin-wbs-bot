@@ -75,11 +75,20 @@ async def run_cycle(http, cfg, st, dl) -> int:
                        "quality": quality}
         scanned += len(ads)
         log.info("portal %s: %d ads from %s", name, len(ads), used)
-        pushed, capped = await _ingest(http, cfg, st, _sort_priority(st, cfg, ads),
-                                       first, pushed, dl, geo_budget)
+        try:
+            pushed, capped = await _ingest(http, cfg, st, _sort_priority(st, cfg, ads),
+                                           first, pushed, dl, geo_budget)
+        except Exception as exc:
+            log.exception("portal %s ingest failed: %s", name, exc)
+            stats[name]["status"] = "error"
+            stats[name]["error"] = f"ingest: {exc}"[:200]
+            continue
         if capped:
             return pushed
-        pushed = await _mark_removed(http, cfg, st, name, ads, pushed, dl)
+        try:
+            pushed = await _mark_removed(http, cfg, st, name, ads, pushed, dl)
+        except Exception:
+            log.exception("mark removed failed for portal %s", name)
 
     await check_portal_quality(http, cfg, st)
 
@@ -119,8 +128,15 @@ async def run_cycle(http, cfg, st, dl) -> int:
         scanned += len(ads)
         log.info("%s: %d ads", name, len(ads))
         silent = first or (first_ibw_full and cfg.get("silent_first_run", True))
-        pushed, capped = await _ingest(http, cfg, st, _sort_priority(st, cfg, ads),
-                                       silent, pushed, dl, geo_budget)
+        try:
+            pushed, capped = await _ingest(http, cfg, st, _sort_priority(st, cfg, ads),
+                                           silent, pushed, dl, geo_budget)
+        except Exception as exc:
+            log.exception("%s ingest failed: %s", name, exc)
+            st.setdefault("source_stats", {})[name] = {
+                "count": len(ads), "status": "error",
+                "error": f"ingest: {exc}"[:160], "ts": int(time.time())}
+            continue
         if (name == "inberlinwohnen" and st.get("ibw_full_scan")
                 and not st.get("ibw_digest_sent")):
             n = await send_digest(http, cfg, st)

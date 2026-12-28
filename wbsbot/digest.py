@@ -112,7 +112,6 @@ async def maybe_send_daily(http, cfg, st) -> int:
         lines = [
             f"📊 <b>Итог дня</b> ({now.strftime('%d.%m')})",
             f"Новых квартир: {int(ds.get('new') or 0)}",
-            f"Снято с сайта: {int(ds.get('removed') or 0)}",
             f"Сейчас в базе под твои фильтры: {len(active)}",
         ]
         fresh = sorted([r for r in active if (r.get("ts") or 0) >= start_ts

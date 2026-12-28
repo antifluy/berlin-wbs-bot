@@ -57,54 +57,29 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
                         and existing.get("wbs") in ("", "unknown", None)):
                     existing["wbs"] = ad.wbs
             if (isinstance(existing, dict) and ad.price and existing.get("price")):
-                if int(ad.price) > int(existing["price"]):
+                old = int(existing["price"])
+                if int(ad.price) > old:
                     existing["price"] = ad.price
                     if ad.size:
                         existing["size"] = ad.size
                     continue
-            if (isinstance(existing, dict)
-                    and ad.price and existing.get("price")
-                    and int(ad.price) < int(existing["price"])):
-                old = existing["price"]
-                ad.wbs = ad.wbs or str(existing.get("wbs") or "")
-                ad.wbs_label = ad.wbs_label or str(existing.get("wbs_label") or "")
-                ad.wbs_special = bool(ad.wbs_special or existing.get("wbs_special"))
-                if existing.get("metro_min") is not None and ad.metro_min is None:
-                    ad.metro_min = int(existing["metro_min"])
-                    ad.metro_station = str(existing.get("metro_station") or "")
-                now = int(time.time())
-                existing.update({
-                    "price": ad.price,
-                    "cold": ad.cold if ad.cold is not None else existing.get("cold"),
-                    "extras": ad.extras if ad.extras is not None else existing.get("extras"),
-                    "body": ad.body[:300], "wbs": ad.wbs,
-                    "wbs_label": ad.wbs_label, "wbs_special": ad.wbs_special,
-                    "metro_min": ad.metro_min, "metro_station": ad.metro_station,
-                    "ts": now,
-                })
-                if not silent:
-                    recs = [c for c in _recipients(st, cfg, ad) if c is not None]
-                    if recs:
-                        _bump_day(st, "price_down")
-                    prio_sent = 0
-                    for cid in recs:
-                        ucfg = user_cfg(st, cfg, cid)
-                        prio = _priority_of(ad, ucfg)
-                        text = ((f"💶 <b>Цена снижена: {old} € → {ad.price} €</b>\n\n")
-                                + render(ad, cfg=ucfg))
-                        if prio:
-                            if prio_sent >= MAX_PRIORITY_PUSH_PER_RUN:
-                                _queue_message(st, cid, text, ad.key, "down", True)
-                                continue
-                            prio_sent += 1
-                        elif pushed >= MAX_PUSH_PER_RUN:
-                            _queue_message(st, cid, text, ad.key, "down", False)
-                            continue
-                        else:
-                            pushed += 1
-                        if await send_or_queue(http, cfg, st, cid, text, key=ad.key,
-                                               kind="down", prio=prio, dl=dl):
-                            await asyncio.sleep(0.3)
+                if int(ad.price) < old:
+                    # Keep the catalog price fresh; no separate price-drop message.
+                    ad.wbs = ad.wbs or str(existing.get("wbs") or "")
+                    ad.wbs_label = ad.wbs_label or str(existing.get("wbs_label") or "")
+                    ad.wbs_special = bool(ad.wbs_special or existing.get("wbs_special"))
+                    if existing.get("metro_min") is not None and ad.metro_min is None:
+                        ad.metro_min = int(existing["metro_min"])
+                        ad.metro_station = str(existing.get("metro_station") or "")
+                    existing.update({
+                        "price": ad.price,
+                        "cold": ad.cold if ad.cold is not None else existing.get("cold"),
+                        "extras": ad.extras if ad.extras is not None else existing.get("extras"),
+                        "body": ad.body[:300], "wbs": ad.wbs,
+                        "wbs_label": ad.wbs_label, "wbs_special": ad.wbs_special,
+                        "metro_min": ad.metro_min, "metro_station": ad.metro_station,
+                        "ts": int(time.time()),
+                    })
             continue
         if not (_recipients(st, cfg, ad, pre=True)
                 or _near_recipients(st, cfg, ad, pre=True)):
@@ -153,7 +128,6 @@ async def _ingest(http, cfg, st, ads, first, pushed, dl=None, geo_budget=None):
         if alive is False:
             cat[ad.key]["removed"] = now
             cat[ad.key]["alive_ts"] = 0
-            _bump_day(st, "removed", 1)
             _bump_filter_stat(st, "gone")
             log.info("listing already gone, skipped: %s", ad.url)
             continue

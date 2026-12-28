@@ -1,4 +1,4 @@
-"""Listing liveness checks, removed alerts, priority checks."""
+"""Listing liveness checks, removed marking, priority checks."""
 import asyncio
 import time
 import unittest
@@ -74,7 +74,7 @@ class AliveTests(BotCase):
         self.assertEqual(self.last_answer().get("text"),
                          "🔴 Объявление уже снято с сайта")
 
-    def test_priority_alive_check_marks_gone_and_notifies(self):
+    def test_priority_alive_check_marks_gone_without_message(self):
         cfg = mkcfg({"priority_districts": ["Lichtenberg"]})
         st = mkst(filters={"priority_districts": ["Lichtenberg"]})
         gone = mkad("portal:howoge:p1", "howoge",
@@ -100,9 +100,9 @@ class AliveTests(BotCase):
         self.assertFalse(st["listings"][alive.key].get("removed"))
         self.assertFalse(st["listings"][far.key].get("removed"))
         self.assertGreater(st["listings"][alive.key]["alive_ts"], old)
-        self.assertEqual([(c, k) for c, k, _, _ in self.orq],
-                         [(222, "removed")])
-        self.assertEqual(pushed, 1)
+        self.assertEqual(self.orq, [])
+        self.assertEqual(self.sent, [])
+        self.assertEqual(pushed, 0)
 
     def test_priority_alive_check_skips_fresh_rows(self):
         cfg = mkcfg({"priority_districts": ["Lichtenberg"]})

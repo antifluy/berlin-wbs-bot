@@ -249,7 +249,8 @@ async def kleinanzeigen(http, cfg, dl, st: dict | None = None) -> list[Ad]:
                     ad.wbs = "required"
                 if st is not None:
                     st.setdefault("wbs_cache", {})[ad.url] = {
-                        "label": ad.wbs_label, "special": bool(ad.wbs_special)}
+                        "label": ad.wbs_label, "special": bool(ad.wbs_special),
+                        "ts": now}
                 cache[ad.key] = {"ts": now, "ok": True, "reason": "",
                                  "label": ad.wbs_label,
                                  "special": bool(ad.wbs_special),

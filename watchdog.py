@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Silence watchdog: alerts subscribers in Telegram when the bot is offline
-(longer than 2 hours without a run), with a 6-hour cooldown.
+"""Silence watchdog: alerts when the bot is offline, hung or does not save state.
 
-Alive = a flatbot workflow run is in progress/queued OR the last run in
-state.json is fresh. The GitHub API check avoids false alarms while a job is
-running and has not committed its state yet.
+Checks:
+- offline: no flatbot run is active and last_run in state.json is older than 2h;
+- hung: a run is active (in_progress/queued), but no scan cycle happened for
+  more than 1h — the run is cancelled and a fresh one is dispatched;
+- stale state: state.json in the private state repo was not committed for
+  more than 30 minutes (snapshot step or push is broken).
 
-Subscriber data and watchdog.json (alert cooldown) live in STATE_DIR (the
-private state repo in Actions), so a run never changes the public repo.
+Technical alerts go to the owner only; "Бот молчит" goes to all subscribers.
+A 6-hour cooldown between alerts is stored in watchdog.json (private state).
 """
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import logging
 import os
-import re
 import subprocess
 import sys
 import time
@@ -22,26 +24,22 @@ from pathlib import Path
 
 import httpx
 
+from wbsbot.logs import mask_sensitive
+
 ROOT = Path(__file__).resolve().parent
 STATE_DIR = Path(os.environ.get("STATE_DIR") or ROOT)
 STATE_PATH = STATE_DIR / "state.json"
 ALERT_PATH = STATE_DIR / "watchdog.json"
 
 REPO = os.environ.get("GITHUB_REPOSITORY") or "antifluy/berlin-wbs-bot"
-RUNS_URL = f"https://api.github.com/repos/{REPO}/actions/workflows/flatbot.yml/runs"
+REPO_API = f"https://api.github.com/repos/{REPO}"
+RUNS_URL = f"{REPO_API}/actions/workflows/flatbot.yml/runs"
 SILENCE_SEC = 2 * 3600
+STALE_CYCLE_SEC = 60 * 60
 STATE_STALE_SEC = 30 * 60
 COOLDOWN_SEC = 6 * 3600
-
-# Hide bot tokens and long numeric IDs in whatever the watchdog prints.
-_TOKEN_RE = re.compile(r"\d{5,}:[A-Za-z0-9_-]{25,}")
-_LONG_ID_RE = re.compile(r"(?<!\d)\d{8,}(?!\d)")
-
-
-def mask_sensitive(text) -> str:
-    text = _TOKEN_RE.sub("<token>", str(text))
-    return _LONG_ID_RE.sub("<id>", text)
-
+RESTART_COOLDOWN_SEC = 30 * 60
+ACTIVE_STATUSES = ("in_progress", "queued", "waiting", "pending", "requested")
 
 # httpx logs every request URL at INFO, including the Telegram bot token.
 for _noisy in ("httpx", "httpcore"):
@@ -78,6 +76,26 @@ def all_paused(st: dict) -> bool:
     return True
 
 
+def owner_chats(st: dict) -> list[int]:
+    """Owner chats for technical alerts; first subscriber if owner is unknown."""
+    subs = []
+    for c in st.get("subs") or []:
+        try:
+            subs.append(int(c))
+        except (TypeError, ValueError):
+            continue
+    owner = st.get("owner_id")
+    oid = None
+    if owner not in (None, ""):
+        try:
+            oid = int(owner)
+        except (TypeError, ValueError):
+            oid = None
+    if oid is None and subs:
+        oid = subs[0]
+    return [oid] if oid is not None else subs
+
+
 def load_json(path: Path, default):
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -85,10 +103,27 @@ def load_json(path: Path, default):
         return default
 
 
-def bot_alive(now: float, st: dict, http: httpx.Client) -> bool:
+def _parse_ts(value) -> float:
+    if not value:
+        return 0.0
+    try:
+        return _dt.datetime.strptime(
+            str(value), "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=_dt.timezone.utc).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def bot_state(now: float, st: dict, http: httpx.Client) -> dict:
+    """What the watchdog can tell about the bot now.
+
+    Returns {"alive": bool, "reason": fresh|active|recent|hung|offline,
+    "run_id": int|None, "cycle_age": int|None}.
+    """
     last_run = int(st.get("last_run") or 0)
     if last_run and now - last_run <= SILENCE_SEC:
-        return True
+        return {"alive": True, "reason": "fresh", "run_id": None, "cycle_age": None}
+    offline = {"alive": False, "reason": "offline", "run_id": None, "cycle_age": None}
     try:
         headers = {"Accept": "application/vnd.github+json"}
         gh_token = (os.environ.get("GITHUB_TOKEN") or "").strip()
@@ -97,25 +132,65 @@ def bot_alive(now: float, st: dict, http: httpx.Client) -> bool:
         r = http.get(RUNS_URL, params={"per_page": 5},
                      headers=headers, timeout=15)
         if r.status_code == 200:
-            runs = r.json().get("workflow_runs") or []
+            runs = (r.json() or {}).get("workflow_runs") or []
             for run in runs:
-                if run.get("status") in ("in_progress", "queued", "waiting",
-                                         "pending", "requested"):
-                    return True
+                if run.get("status") in ACTIVE_STATUSES:
+                    run_id = run.get("id")
+                    started = _parse_ts(run.get("run_started_at")
+                                        or run.get("created_at"))
+                    base = max(float(last_run), started)
+                    age = int(now - base) if base else None
+                    if age is not None and age > STALE_CYCLE_SEC:
+                        return {"alive": False, "reason": "hung",
+                                "run_id": run_id, "cycle_age": age}
+                    return {"alive": True, "reason": "active",
+                            "run_id": run_id, "cycle_age": age}
             if runs:
                 # A run started recently may be starting up.
-                import datetime as _dt
-                ts = runs[0].get("run_started_at") or runs[0].get("created_at")
-                if ts:
-                    started = _dt.datetime.strptime(
-                        ts, "%Y-%m-%dT%H:%M:%SZ").replace(
-                            tzinfo=_dt.timezone.utc).timestamp()
-                    if now - started <= SILENCE_SEC:
-                        return True
-            return False
+                started = _parse_ts(runs[0].get("run_started_at")
+                                    or runs[0].get("created_at"))
+                if started and now - started <= SILENCE_SEC:
+                    return {"alive": True, "reason": "recent",
+                            "run_id": None, "cycle_age": None}
+            return offline
     except Exception as exc:
         print("runs API failed:", mask_sensitive(str(exc))[:120], file=sys.stderr)
-    return False
+    return offline
+
+
+def bot_alive(now: float, st: dict, http: httpx.Client) -> bool:
+    return bool(bot_state(now, st, http)["alive"])
+
+
+def restart_hung(http: httpx.Client, run_id) -> bool:
+    """Cancel the hung flatbot run and start a fresh one. Needs GITHUB_TOKEN."""
+    token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+    if not token:
+        print("watchdog: no GITHUB_TOKEN, cannot restart", file=sys.stderr)
+        return False
+    headers = {"Authorization": f"Bearer {token}",
+               "Accept": "application/vnd.github+json"}
+    ok = True
+    if run_id:
+        try:
+            r = http.post(f"{REPO_API}/actions/runs/{run_id}/cancel",
+                          headers=headers, timeout=20)
+            print(f"watchdog: cancel run {run_id}: HTTP {r.status_code}")
+            if r.status_code not in (200, 202, 204, 409):
+                ok = False
+        except Exception as exc:
+            print("watchdog: cancel failed:", type(exc).__name__, file=sys.stderr)
+            ok = False
+    try:
+        r = http.post(f"{REPO_API}/actions/workflows/flatbot.yml/dispatches",
+                      headers=headers, json={"ref": "main"}, timeout=20)
+        print(f"watchdog: dispatch flatbot: HTTP {r.status_code}")
+        if r.status_code not in (201, 204):
+            ok = False
+    except Exception as exc:
+        print("watchdog: dispatch failed:", type(exc).__name__, file=sys.stderr)
+        ok = False
+    return ok
 
 
 def main() -> int:
@@ -124,7 +199,10 @@ def main() -> int:
     alert = load_json(ALERT_PATH, {})
     if not isinstance(st, dict):
         st = {}
-    last_alert = int((alert or {}).get("last_alert") or 0)
+    if not isinstance(alert, dict):
+        alert = {}
+    last_alert = int(alert.get("last_alert") or 0)
+    last_restart = int(alert.get("last_restart") or 0)
     if now - last_alert < COOLDOWN_SEC:
         print("watchdog: cooldown active")
         return 0
@@ -132,25 +210,47 @@ def main() -> int:
         if all_paused(st):
             print("watchdog: all subscribers paused")
             return 0
-        if bot_alive(now, st, http):
+        info = bot_state(now, st, http)
+        if info["alive"]:
             print("watchdog: bot alive")
             return 0
         token = (os.environ.get("BOT_TOKEN") or "").strip()
-        subs = [int(c) for c in (st.get("subs") or [])]
-        if not token or not subs:
+        all_subs = []
+        for c in st.get("subs") or []:
+            try:
+                all_subs.append(int(c))
+            except (TypeError, ValueError):
+                continue
+        if not token or not all_subs:
             print("watchdog: no token or no subscribers")
             return 0
         age = state_commit_age(now)
-        if age is not None and age > STATE_STALE_SEC:
-            mins = int(age // 60)
-            text = (f"⚠️ <b>state.json не обновлялся {mins} мин.</b>\n"
-                    "Бот работает, но состояние не сохраняется — проверь GitHub Actions → flatbot "
-                    "(шаг state snapshot и push).")
+        technical = False
+        restarted = False
+        if info["reason"] == "hung":
+            technical = True
+            mins = max(1, int((info.get("cycle_age") or 0) // 60))
+            if age is not None and age > STATE_STALE_SEC:
+                text = (f"⚠️ <b>Бот работает, но state.json не сохраняется "
+                        f"{int(age // 60)} мин.</b>\n"
+                        "Проверь GitHub Actions → flatbot (шаг state snapshot и push).")
+            else:
+                if now - last_restart >= RESTART_COOLDOWN_SEC:
+                    restarted = restart_hung(http, info.get("run_id"))
+                if restarted:
+                    text = (f"⚠️ <b>Бот завис: проверок не было {mins} мин, "
+                            "хотя запуск идёт.</b>\nЗапуск отменён, бот перезапущен.")
+                else:
+                    text = (f"⚠️ <b>Бот завис: проверок не было {mins} мин.</b>\n"
+                            "Проверь GitHub Actions → flatbot и перезапусти workflow.")
         else:
+            # Offline: no active run and last_run is old. Subscribers get the
+            # simple silence alert; technical details stay with the owner.
             text = ("⚠️ <b>Бот молчит больше 2 часов.</b>\n"
                     "Проверь GitHub Actions → flatbot: запуск не идёт или падает.")
+        targets = owner_chats(st) if technical else all_subs
         sent = 0
-        for chat_id in subs:
+        for chat_id in targets:
             try:
                 r = http.post(
                     f"https://api.telegram.org/bot{token}/sendMessage",
@@ -167,10 +267,14 @@ def main() -> int:
                 print(f"watchdog: send error: {type(exc).__name__}",
                       file=sys.stderr)
             time.sleep(0.4)
-        if sent:
+        if sent or restarted:
+            if sent:
+                alert["last_alert"] = int(now)
+            if restarted:
+                alert["last_restart"] = int(now)
             ALERT_PATH.write_text(
-                json.dumps({"last_alert": int(now)}, ensure_ascii=False),
-                encoding="utf-8")
+                json.dumps(alert, ensure_ascii=False), encoding="utf-8")
+        if sent:
             print(f"watchdog: alert sent to {sent} chat(s)")
             return 0
     return 1

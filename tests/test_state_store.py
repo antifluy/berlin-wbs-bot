@@ -77,7 +77,9 @@ class StateStoreTests(unittest.TestCase):
             self.assertEqual(st[key], {}, key)
         self.assertEqual(st["outbox"], [])
         self.assertEqual(st["users"], {})
-        self.assertIsNone(st["owner_id"])  # first subscriber is not a number
+        # Non-numeric subscribers are dropped; the only real one becomes owner.
+        self.assertEqual(st["subs"], [777])
+        self.assertEqual(st["owner_id"], 777)
 
     def test_save_state_makes_backup_and_prunes_old(self):
         now = int(time.time())
@@ -109,6 +111,46 @@ class StateStoreTests(unittest.TestCase):
         self.assertFalse(self.backup.exists())
         saved = json.loads(self.state.read_text(encoding="utf-8"))
         self.assertIn("seen", saved)
+
+
+    def test_save_state_trims_wbs_cache_by_age_and_size(self):
+        now = int(time.time())
+        old = now - 70 * 86400
+        st = mkst(wbs_cache={
+            "old": {"label": "a", "ts": old},
+            "fresh": {"label": "b", "ts": now - 3600},
+            "no_ts": {"label": "c"},
+            "bad": "x",
+        })
+        with patched("WBS_KEEP_DAYS", 60), patched("WBS_CACHE_MAX", 10):
+            self.save(st)
+        saved = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(set(saved["wbs_cache"]), {"fresh"})
+        st = mkst(wbs_cache={f"u{i}": {"ts": now - i} for i in range(4)})
+        with patched("WBS_KEEP_DAYS", 60), patched("WBS_CACHE_MAX", 2):
+            self.save(st)
+        saved = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(set(saved["wbs_cache"]), {"u0", "u1"})
+
+    def test_last_snapshot_ts(self):
+        import os
+        import subprocess
+        repo = Path(self.tmp.name) / "repo"
+        repo.mkdir()
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        (repo / "state.json").write_text("{}", encoding="utf-8")
+        subprocess.run(["git", "add", "state.json"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "s"], cwd=repo,
+                       check=True, env=env)
+        with patched("STATE_DIR", repo):
+            ts = state_store.last_snapshot_ts()
+        self.assertGreater(ts, int(time.time()) - 60)
+        empty = Path(self.tmp.name) / "empty"
+        empty.mkdir()
+        with patched("STATE_DIR", empty), patched("ROOT", empty):
+            self.assertEqual(state_store.last_snapshot_ts(), 0)
 
 
 if __name__ == "__main__":

@@ -61,18 +61,20 @@ class MarkTests(BotCase):
         self.assertEqual(_recipients(st, self.cfg, ad), [222])
         self.assertEqual(_recipients(st, self.cfg, ad, pre=True), [222])
 
-    def test_removed_alert_skips_applied_user(self):
+    def test_removed_marks_row_without_notification(self):
         st = mkst()
         ad = mkad("portal:degewo:rem", "degewo",
                   "https://www.degewo.de/x/rem")
         st["listings"][ad.key] = row_of(ad, added=10)
         st["seen"][ad.key] = 10
-        st["applied_by_user"]["111"] = {ad.key: 20}
-        asyncio.run(_mark_removed(None, self.cfg, st, "degewo", [], 0,
-                                          portals.NULL_DL))
+        pushed = asyncio.run(_mark_removed(None, self.cfg, st, "degewo", [],
+                                           3, portals.NULL_DL))
         self.assertTrue(st["listings"][ad.key].get("removed"))
-        self.assertEqual([(c[0], c[1]) for c in self.orq],
-                         [(222, "removed")])
+        self.assertEqual(self.orq, [])
+        self.assertEqual(self.sent, [])
+        self.assertEqual(pushed, 3)
+        uc = user_cfg(st, self.cfg, 222)
+        self.assertEqual(_user_catalog(st, uc, 222), [])
 
 
 if __name__ == "__main__":
