@@ -8,6 +8,31 @@ from .telegram import tg_call
 from .users import is_owner, user_paused
 
 
+def split_message(text: str, limit: int = 3800) -> list[str]:
+    """Split a long HTML text into Telegram-sized messages on line breaks."""
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    cur = ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        if not cur:
+            cur = line
+        elif len(cur) + 1 + len(line) <= limit:
+            cur += "\n" + line
+        else:
+            chunks.append(cur)
+            cur = line
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 async def _admin_text(http, cfg, st) -> str:
     subs: list[int] = []
     for c in st.get("subs") or []:

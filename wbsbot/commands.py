@@ -13,7 +13,8 @@ from .marks import _is_mark_alias
 from .settings import BERLIN_TZ, SETTABLE, coerce, save_config, set_path
 from .state_store import last_snapshot_ts
 from .telegram import send
-from .users import PER_USER_KEYS, is_owner, save_user_value, user_hidden, user_paused
+from .users import (PER_USER_KEYS, is_owner, save_user_value, user_cfg,
+                    user_hidden, user_paused)
 from .util import _fmt_age, _real_seen_count, _today_berlin
 from .wbs import JC_KLIMA, JC_KLIMA_EXTRA, WBS_LIMITS, jc_base, jc_heat, wbs_income_limit
 
@@ -34,8 +35,11 @@ async def cmd_set(http, cfg, chat_id: int, rest: str, st: dict | None = None):
         await send(http, cfg, chat_id, f"Не понял значение: {exc}")
         return
     if st is not None and key in PER_USER_KEYS:
-        save_user_value(st, chat_id, cfg, key, value)
-        await send(http, cfg, chat_id,
+        # Personal setting: never touch the shared cfg (it may hold other
+        # fields of this user, e.g. when /set is called with the global cfg).
+        ucfg = user_cfg(st, cfg, chat_id)
+        save_user_value(st, chat_id, ucfg, key, value)
+        await send(http, ucfg, chat_id,
                    f"{key} = {json.dumps(value, ensure_ascii=False)} (только для тебя)")
         return
     if not is_owner(st or {}, chat_id, cfg):
