@@ -1,4 +1,4 @@
-"""Silence watchdog: alive checks, hung runs, cooldown, owner alerts."""
+"""Watchdog core: state reader, owner chats, bot state, restarts."""
 import contextlib
 import datetime as dt
 import io
@@ -63,13 +63,39 @@ class WatchdogTests(unittest.TestCase):
         self.assertTrue(watchdog.all_paused(st))
 
     def test_owner_chats(self):
-        self.assertEqual(watchdog.owner_chats({"subs": [111, 222]}), [111])
-        self.assertEqual(
-            watchdog.owner_chats({"subs": [111, 222], "owner_id": 222}), [222])
-        self.assertEqual(
-            watchdog.owner_chats({"subs": ["x", "333"], "owner_id": "333"}),
-            [333])
-        self.assertEqual(watchdog.owner_chats({"subs": []}), [])
+        env = dict(os.environ)
+        env.pop("OWNER_ID", None)
+        env.pop("OWNER_IDS", None)
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(watchdog.owner_chats({"subs": [111, 222]}), [111])
+            self.assertEqual(
+                watchdog.owner_chats({"subs": [111, 222], "owner_id": 222}),
+                [222])
+            self.assertEqual(
+                watchdog.owner_chats({"subs": ["x", "333"],
+                                      "owner_id": "333"}), [333])
+            self.assertEqual(watchdog.owner_chats({"subs": []}), [])
+        with mock.patch.dict(os.environ, {"OWNER_ID": "5",
+                                          "OWNER_IDS": "6, 7"},
+                             clear=True):
+            self.assertEqual(
+                watchdog.owner_chats({"subs": [111], "owner_id": 111}),
+                [5, 6, 7])
+
+    def test_read_state(self):
+        self.assertEqual(watchdog.read_state(), ({}, "state.json не найден"))
+        self.state_path.write_text("{broken", encoding="utf-8")
+        st, problem = watchdog.read_state()
+        self.assertEqual(st, {})
+        self.assertIn("не JSON", problem)
+        self.write_state([1, 2])
+        self.assertIn("не объект", watchdog.read_state()[1])
+        self.write_state({})
+        self.assertIn("пустой", watchdog.read_state()[1])
+        self.write_state({"subs": [111]})
+        self.assertEqual(watchdog.read_state(), ({"subs": [111]}, ""))
+        self.write_state({"owner_id": 111})
+        self.assertEqual(watchdog.read_state()[1], "")
 
     def test_bot_alive_by_fresh_last_run_without_http(self):
         class NoHttp:
@@ -169,6 +195,40 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(info["reason"], "hung")
         self.assertEqual(info["cycle_age"], 2 * 3600 + 60)
 
+    def test_bot_state_hung_prefers_in_progress_run(self):
+        now = 1_800_000_000.0
+        old_run = _iso(now - 3 * 3600)
+        info = self._state({"workflow_runs": [
+            {"id": 90, "status": "pending", "run_started_at": old_run},
+            {"id": 91, "status": "in_progress", "run_started_at": old_run}]},
+            now=now)
+        self.assertEqual(info["reason"], "hung")
+        self.assertEqual(info["run_id"], 91)
+
+    def test_bot_state_failing_series(self):
+        now = 1_800_000_000.0
+        runs = [{"status": "completed", "conclusion": "failure",
+                 "updated_at": _iso(now - 60 * (i + 1))} for i in range(3)]
+        info = self._state({"workflow_runs": runs}, now=now)
+        self.assertEqual(info["reason"], "failing")
+        self.assertFalse(info["alive"])
+        self.assertEqual(info["failures"], 3)
+        # Only 2 failures in the window: not "failing".
+        info = self._state({"workflow_runs": runs[:2]}, now=now)
+        self.assertEqual(info["reason"], "offline")
+        self.assertEqual(info["failures"], 2)
+        # Old failures outside 30 minutes do not count.
+        old = _iso(now - 3 * 3600)
+        runs = [{"status": "completed", "conclusion": "timed_out",
+                 "updated_at": old} for _ in range(5)]
+        info = self._state({"workflow_runs": runs}, now=now)
+        self.assertEqual(info["reason"], "offline")
+        self.assertEqual(info["failures"], 0)
+        # A fresh last_run still means alive even after failures.
+        info = self._state({"workflow_runs": runs}, now=now,
+                           last_run=int(now - 60))
+        self.assertEqual(info["reason"], "fresh")
+
     def test_state_commit_age(self):
         repo = self.dir / "repo"
         repo.mkdir()
@@ -193,7 +253,7 @@ class WatchdogTests(unittest.TestCase):
 
     # ---------- restart ----------
 
-    def test_restart_hung_calls_api(self):
+    def test_restart_calls_api(self):
         seen = []
 
         def handler(request):
@@ -205,7 +265,7 @@ class WatchdogTests(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False):
             with httpx.Client(transport=httpx.MockTransport(handler)) as http:
-                ok = watchdog.restart_hung(http, 321)
+                ok = watchdog.restart_bot(http, 321)
         self.assertTrue(ok)
         self.assertEqual(seen[0][1],
                          watchdog.REPO_API + "/actions/runs/321/cancel")
@@ -213,197 +273,26 @@ class WatchdogTests(unittest.TestCase):
             seen[1][1],
             watchdog.REPO_API + "/actions/workflows/flatbot.yml/dispatches")
         self.assertTrue(all(item[2] == "Bearer tok" for item in seen))
+        # Without run_id only the dispatch is sent.
+        seen.clear()
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False):
+            with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+                self.assertTrue(watchdog.restart_bot(http))
+        self.assertEqual(len(seen), 1)
+        self.assertIn("/dispatches", seen[0][1])
 
-    def test_restart_hung_errors_return_false(self):
+    def test_restart_errors_return_false(self):
         def handler(request):
             return httpx.Response(500, json={})
 
         with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False):
             with httpx.Client(transport=httpx.MockTransport(handler)) as http:
-                self.assertFalse(watchdog.restart_hung(http, 321))
+                self.assertFalse(watchdog.restart_bot(http, 321))
         env = dict(os.environ)
         env.pop("GITHUB_TOKEN", None)
         with mock.patch.dict(os.environ, env, clear=True):
             with httpx.Client(transport=httpx.MockTransport(handler)) as http:
-                self.assertFalse(watchdog.restart_hung(http, 321))
-
-    # ---------- main() ----------
-
-    class FakeClient:
-        def __init__(self, posts):
-            self.posts = posts
-            self.gets = 0
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def get(self, *args, **kwargs):
-            self.gets += 1
-            return httpx.Response(200, json={"workflow_runs": []})
-
-        def post(self, url, json=None, timeout=None, **kwargs):
-            self.posts.append((url, json))
-            if "/actions/" in url:
-                code = 202 if url.endswith("/cancel") else 204
-                return httpx.Response(code, json={})
-            return httpx.Response(200, json={"ok": True})
-
-    def run_main(self, state, posts=None, env_token="1:test", alive=False,
-                 age=600, alert=None, info=None, gh_token=None):
-        self.write_state(state)
-        if alert is not None:
-            self.alert_path.write_text(json.dumps(alert), encoding="utf-8")
-        posts = posts if posts is not None else self.FakeClient([])
-        if info is None:
-            info = ({"alive": True, "reason": "fresh", "run_id": None,
-                     "cycle_age": None} if alive else
-                    {"alive": False, "reason": "offline", "run_id": None,
-                     "cycle_age": None})
-
-        class FakeHttpx:
-            @staticmethod
-            def Client(*args, **kwargs):
-                return posts
-
-        env = dict(os.environ)
-        env.pop("BOT_TOKEN", None)
-        env.pop("GITHUB_TOKEN", None)
-        if env_token is not None:
-            env["BOT_TOKEN"] = env_token
-        if gh_token is not None:
-            env["GITHUB_TOKEN"] = gh_token
-        out = io.StringIO()
-        err = io.StringIO()
-        with mock.patch.object(watchdog, "time", FakeTime), \
-                mock.patch.object(watchdog, "httpx", FakeHttpx), \
-                mock.patch.object(watchdog, "bot_state",
-                                  lambda now, st, http: info), \
-                mock.patch.object(watchdog, "state_commit_age", lambda now: age), \
-                mock.patch.dict(os.environ, env, clear=True):
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                rc = watchdog.main()
-        return rc, out.getvalue(), err.getvalue(), posts
-
-    def test_main_cooldown_active(self):
-        class Boom:
-            def __init__(self, *a, **k):
-                raise AssertionError("client must not be created")
-        alert = {"last_alert": int(FakeTime.NOW) - 60}
-        self.write_state({"subs": [111], "last_run": 0})
-        self.alert_path.write_text(json.dumps(alert), encoding="utf-8")
-        out = io.StringIO()
-        with mock.patch.object(watchdog, "time", FakeTime), \
-                mock.patch.object(watchdog, "httpx", mock.Mock(Client=Boom)), \
-                contextlib.redirect_stdout(out):
-            rc = watchdog.main()
-        self.assertEqual(rc, 0)
-        self.assertIn("cooldown active", out.getvalue())
-
-    def test_main_all_paused_is_quiet(self):
-        rc, out, _, posts = self.run_main({"subs": [], "paused": True})
-        self.assertEqual(rc, 0)
-        self.assertIn("all subscribers paused", out)
-        self.assertEqual(posts.posts, [])
-
-    def test_main_bot_alive_is_quiet(self):
-        rc, out, _, posts = self.run_main({"subs": [111], "last_run": 5},
-                                          alive=True)
-        self.assertEqual(rc, 0)
-        self.assertIn("bot alive", out)
-        self.assertEqual(posts.posts, [])
-
-    def test_main_no_token_is_quiet(self):
-        rc, out, _, posts = self.run_main({"subs": [111], "last_run": 0},
-                                          env_token=None)
-        self.assertEqual(rc, 0)
-        self.assertIn("no token or no subscribers", out)
-        self.assertEqual(posts.posts, [])
-
-    def test_main_hung_with_stale_state_alerts_owner_only(self):
-        info = {"alive": False, "reason": "hung", "run_id": 555,
-                "cycle_age": 7200}
-        rc, out, _, posts = self.run_main(
-            {"subs": [111, 222], "owner_id": 111, "last_run": 0},
-            info=info, age=3600)
-        self.assertEqual(rc, 0)
-        self.assertEqual(len(posts.posts), 1)
-        url, payload = posts.posts[0]
-        self.assertIn("/sendMessage", url)
-        self.assertEqual(payload["chat_id"], 111)
-        self.assertIn("state.json не сохраняется 60 мин.", payload["text"])
-        self.assertIn("alert sent to 1 chat(s)", out)
-
-    def test_main_hung_restarts_and_alerts_owner(self):
-        info = {"alive": False, "reason": "hung", "run_id": 555,
-                "cycle_age": 7200}
-        rc, out, _, posts = self.run_main(
-            {"subs": [111, 222], "owner_id": 111, "last_run": 0},
-            info=info, age=120, gh_token="tok")
-        self.assertEqual(rc, 0)
-        urls = [u for u, _ in posts.posts]
-        self.assertEqual(len(urls), 3)
-        self.assertIn("/actions/runs/555/cancel", urls[0])
-        self.assertIn("/actions/workflows/flatbot.yml/dispatches", urls[1])
-        self.assertIn("/sendMessage", urls[2])
-        payload = posts.posts[2][1]
-        self.assertEqual(payload["chat_id"], 111)
-        self.assertIn("Бот завис", payload["text"])
-        self.assertIn("перезапущен", payload["text"])
-        alert = json.loads(self.alert_path.read_text(encoding="utf-8"))
-        self.assertEqual(alert["last_alert"], int(FakeTime.NOW))
-        self.assertEqual(alert["last_restart"], int(FakeTime.NOW))
-
-    def test_main_hung_restart_respects_cooldown(self):
-        info = {"alive": False, "reason": "hung", "run_id": 555,
-                "cycle_age": 7200}
-        alert = {"last_restart": int(FakeTime.NOW) - 60}
-        rc, out, _, posts = self.run_main(
-            {"subs": [111], "owner_id": 111, "last_run": 0},
-            info=info, age=120, alert=alert)
-        self.assertEqual(rc, 0)
-        self.assertEqual(len(posts.posts), 1)
-        url, payload = posts.posts[0]
-        self.assertIn("/sendMessage", url)
-        self.assertIn("перезапусти workflow", payload["text"])
-
-    def test_main_silence_alert_goes_to_all_subscribers(self):
-        rc, _, _, posts = self.run_main({"subs": [111, 222], "last_run": 0},
-                                        age=600)
-        self.assertEqual(rc, 0)
-        self.assertEqual([p[1]["chat_id"] for p in posts.posts], [111, 222])
-        _, payload = posts.posts[0]
-        self.assertIn("Бот молчит больше 2 часов", payload["text"])
-
-    def test_main_send_failure_returns_1_without_alert_file(self):
-        class FailingClient(self.FakeClient):
-            def post(self, url, json=None, timeout=None, **kwargs):
-                return httpx.Response(500, json={"ok": False})
-
-        client = FailingClient([])
-        rc, out, err, _ = self.run_main({"subs": [111], "last_run": 0},
-                                        posts=client)
-        self.assertEqual(rc, 1)
-        self.assertFalse(self.alert_path.exists())
-        self.assertIn("send failed", err)
-
-    def test_main_send_exception_keeps_going(self):
-        class FlakyClient(self.FakeClient):
-            def post(self, url, json=None, timeout=None, **kwargs):
-                self.posts.append((url, json))
-                if json["chat_id"] == 111:
-                    raise RuntimeError("net down")
-                return httpx.Response(200, json={"ok": True})
-
-        client = FlakyClient([])
-        rc, out, err, _ = self.run_main({"subs": [111, 222], "last_run": 0},
-                                        posts=client)
-        self.assertEqual(rc, 0)
-        self.assertEqual(len(client.posts), 2)
-        self.assertIn("send error", err)
-        self.assertTrue(self.alert_path.exists())
+                self.assertFalse(watchdog.restart_bot(http, 321))
 
 
 if __name__ == "__main__":
