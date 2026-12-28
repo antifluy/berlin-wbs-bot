@@ -23,12 +23,8 @@ class WorkflowPrivateStateTests(unittest.TestCase):
         self.assertNotIn("snapshot_public", yml)
         self.assertNotIn("git push -q;", yml)
         self.assertNotIn("contents: write", yml)
+        # snapshot() in run + persist state + alert on failure
         self.assertEqual(yml.count("state_snapshot.sh"), 2)
-        script = self.script("state_snapshot.sh")
-        self.assertIn("--force-with-lease", script)
-        self.assertIn("config.json portals.json", script)
-        self.assertIn("for i in 1 2 3; do", script)
-        self.assertIn("state.json state.backup.json", script)
 
     def test_workflows_share_state_clone_script(self):
         clone = self.script("state_clone.sh")

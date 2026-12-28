@@ -70,7 +70,8 @@ class StateSnapshotScriptTests(unittest.TestCase):
         files = git("ls-tree", "--name-only", "main", cwd=self.bare).splitlines()
         self.assertIn("state.json", files)
         self.assertIn("config.json", files)
-        self.assertIn("portals.json", files)
+        # portals.json always comes from the repo, never from the state repo.
+        self.assertNotIn("portals.json", files)
         self.assertEqual(
             git("show", "main:state.json", cwd=self.bare).strip(),
             '{"subs": [111]}')
