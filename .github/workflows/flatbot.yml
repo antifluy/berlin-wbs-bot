@@ -1,11 +1,6 @@
 name: flatbot
 
 on:
-  schedule:
-    # Every 10 minutes: GitHub keeps one running and one pending run in the
-    # flatbot concurrency group, so a fresh run starts right after the current
-    # one ends instead of waiting for the next hourly cron.
-    - cron: "*/10 * * * *"
   workflow_dispatch:
     inputs:
       chain:
@@ -25,13 +20,23 @@ jobs:
   run:
     runs-on: ubuntu-latest
     # GitHub kills a job at 6h. flatbot.py --loop stops by itself after
-    # LOOP_MAX_SEC (5h25m), then state is committed. The next scheduled or
-    # queued run starts right after and keeps the bot online 24/7.
+    # LOOP_MAX_SEC (5h25m), then state is committed. Every run starts the next
+    # one itself (self-chain, no cron): the new run stays pending in the
+    # flatbot concurrency group and starts right after this one ends or is
+    # cancelled.
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: failure backoff
+        # If flatbot keeps failing (3+ failed runs in 20 minutes), sleep a few
+        # minutes before starting again instead of hammering the API.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/backoff.sh 3 20 600 flatbot.yml
 
       - uses: actions/setup-python@v5
         with:
@@ -62,6 +67,8 @@ jobs:
       - name: run
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          OWNER_ID: ${{ secrets.OWNER_ID }}
+          OWNER_IDS: ${{ secrets.OWNER_IDS }}
           PYTHONUNBUFFERED: "1"
           PORTAL_PW: "1"
           LOOP_MAX_SEC: "19500"
@@ -74,11 +81,10 @@ jobs:
           git fetch -q origin "${GITHUB_REF_NAME}" || true
           git reset --hard -q "origin/${GITHUB_REF_NAME}" || true
           # The reset above restores public config.json / portals.json. Take the
-          # runtime copies from the private state repo only after it, otherwise
-          # settings changed through the bot would be lost.
-          for f in config.json portals.json; do
-            if [ -f "$STATE_DIR/$f" ]; then cp "$STATE_DIR/$f" "$f"; fi
-          done
+          # runtime copy of config.json from the private state repo only after
+          # it, otherwise settings changed through the bot would be lost.
+          # portals.json always comes from the repo (only toggles live in state).
+          if [ -f "$STATE_DIR/config.json" ]; then cp "$STATE_DIR/config.json" config.json; fi
           # Smoke check: a broken commit, broken config, broken portals.json or
           # unreadable state must fail here, with an alert, before the bot starts.
           python -m compileall -q wbsbot portals flatbot.py watchdog.py
@@ -121,5 +127,9 @@ jobs:
         if: failure()
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          OWNER_ID: ${{ secrets.OWNER_ID }}
+          OWNER_IDS: ${{ secrets.OWNER_IDS }}
         run: |-
           python flatbot.py --alert "⚠️ Задание flatbot завершилось с ошибкой. Проверь Actions → flatbot." || true
+          ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          bash .github/scripts/state_snapshot.sh "state $ts" || echo "state snapshot push failed"

@@ -27,7 +27,8 @@ class SelfChainTests(unittest.TestCase):
         self.assertNotIn("contents: write", yml)
         self.assertEqual(
             yml.count("bash .github/scripts/dispatch.sh flatbot.yml"), 2)
-        self.assertEqual(yml.count("GH_TOKEN: ${{ github.token }}"), 2)
+        # backoff + schedule next run + next run
+        self.assertEqual(yml.count("GH_TOKEN: ${{ github.token }}"), 3)
         self.assertIn("inputs.chain != 'false'", yml)
         early = yml.index("      - name: schedule next run\n")
         run = yml.index("      - name: run\n")
@@ -43,6 +44,14 @@ class SelfChainTests(unittest.TestCase):
                       yml[early:run])
         self.assertIn("bash .github/scripts/dispatch.sh flatbot.yml 3 5",
                       yml[nxt:alert])
+
+    def test_no_cron_schedules(self):
+        # GitHub cron is unreliable and creates extra queued runs: the bot and
+        # the watchdog only restart themselves (self-chain + watchdog).
+        for name in ("flatbot.yml", "watchdog.yml"):
+            yml = self.read(name)
+            self.assertNotIn("schedule:", yml, name)
+            self.assertNotIn("cron:", yml, name)
 
     def test_watchdog_chains_itself(self):
         yml = self.read("watchdog.yml")

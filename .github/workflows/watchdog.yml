@@ -1,8 +1,6 @@
 name: watchdog
 
 on:
-  schedule:
-    - cron: "*/30 * * * *"
   workflow_dispatch:
     inputs:
       chain:
@@ -41,6 +39,8 @@ jobs:
       - name: check
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          OWNER_ID: ${{ secrets.OWNER_ID }}
+          OWNER_IDS: ${{ secrets.OWNER_IDS }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python watchdog.py
 
@@ -51,7 +51,7 @@ jobs:
       - name: next watchdog
         # GitHub cron fires unreliably here, so watchdog starts the next run
         # itself. It waits about 27 minutes first, so checks repeat roughly
-        # every 30 minutes like the old schedule.
+        # every 30 minutes.
         if: always() && (github.event_name != 'workflow_dispatch' || inputs.chain != 'false')
         env:
           GH_TOKEN: ${{ github.token }}

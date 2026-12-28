@@ -24,7 +24,7 @@ class WorkflowPrivateStateTests(unittest.TestCase):
         self.assertNotIn("git push -q;", yml)
         self.assertNotIn("contents: write", yml)
         # snapshot() in run + persist state + alert on failure
-        self.assertEqual(yml.count("state_snapshot.sh"), 2)
+        self.assertEqual(yml.count("state_snapshot.sh"), 3)
 
     def test_workflows_share_state_clone_script(self):
         clone = self.script("state_clone.sh")
@@ -45,13 +45,15 @@ class WorkflowPrivateStateTests(unittest.TestCase):
         reset_pos = run_part.index(
             'git reset --hard -q "origin/${GITHUB_REF_NAME}"')
         copy_pos = run_part.index(
-            'if [ -f "$STATE_DIR/$f" ]; then cp "$STATE_DIR/$f" "$f"; fi')
+            'if [ -f "$STATE_DIR/config.json" ]; then cp "$STATE_DIR/config.json" config.json; fi')
         smoke_pos = run_part.index("python -m wbsbot.smoke")
         loop_pos = run_part.index("python flatbot.py --loop &")
         self.assertLess(reset_pos, copy_pos)
         self.assertLess(copy_pos, smoke_pos)
         self.assertLess(smoke_pos, loop_pos)
         self.assertNotIn('cp "$RUNNER_TEMP/state/$f" "$f"', yml)
+        self.assertNotIn("for f in config.json portals.json", run_part)
+        self.assertNotIn("$STATE_DIR/portals.json", run_part)
 
     def test_flatbot_smoke_check_compiles_and_loads_config(self):
         yml = self.read("flatbot.yml")
