@@ -7,9 +7,9 @@ import portals
 import time
 
 from .ads import Ad, BASE_HEADERS
-from .settings import ALERT_COOLDOWN, ALIVE_CHECK_MAX, ALIVE_GONE_MARKERS, ALIVE_PERIOD_PRIO, ALIVE_TIMEOUT, QUALITY_VERSION, SOURCE_MISS_LIMIT, STATE_PATH, STATE_SIZE_WARN_BYTES, log
+from .settings import ALERT_COOLDOWN, ALIVE_CHECK_MAX, ALIVE_GONE_MARKERS, ALIVE_PERIOD_PRIO, ALIVE_TIMEOUT, PORTAL_MISS_LIMIT, QUALITY_VERSION, SOURCE_MISS_LIMIT, STATE_PATH, STATE_SIZE_WARN_BYTES, log
 from .telegram import send
-from .users import _any_priority, is_owner
+from .users import _any_priority, owner_ids
 from .util import _fold, _is_developer_ad, _today_berlin
 
 
@@ -78,45 +78,46 @@ def prune_disabled_sources(st: dict, cfg: dict) -> None:
                     node.pop(k, None)
 
 
-def _alert_allowed(st: dict, key: str, cooldown: int) -> bool:
-    alerts = st.setdefault("alerts", {})
+def _alert_ready(st: dict, key: str, cooldown: int) -> bool:
+    alerts = st.get("alerts")
+    if not isinstance(alerts, dict):
+        alerts = {}
     now = int(time.time())
-    if now - int(alerts.get(key) or 0) < cooldown:
-        return False
-    alerts[key] = now
-    return True
+    return now - int(alerts.get(key) or 0) >= cooldown
 
 
 def _alert_recipients(st: dict, cfg: dict) -> list:
-    """Technical alerts go to the owner only; all subscribers only when no
-    owner is known yet."""
+    """Technical alerts go to the owner only (state/config owner or env
+    OWNER_ID/OWNER_IDS); all subscribers only when no owner is known."""
     subs = list(st.get("subs") or [])
-    owners = [cid for cid in subs if is_owner(st, cid, cfg)]
+    owners = owner_ids(st, cfg)
     return owners or subs
 
 
 async def send_alert(http, cfg, st, text: str, key: str = "alert",
                      cooldown: int = ALERT_COOLDOWN, force: bool = False) -> int:
-    """Service alert for the owner only (all subscribers if no owner is set)."""
-    if not force and not _alert_allowed(st, key, cooldown):
+    """Service alert for the owner only (all subscribers if no owner is set).
+    The cooldown starts only after Telegram confirmed at least one delivery,
+    so a failed send is retried on the next cycle."""
+    if not force and not _alert_ready(st, key, cooldown):
         return 0
     n = 0
     for chat_id in _alert_recipients(st, cfg):
-        await send(http, cfg, chat_id, text)
+        if await send(http, cfg, chat_id, text):
+            n += 1
         await asyncio.sleep(0.4)
-        n += 1
+    if n:
+        st.setdefault("alerts", {})[key] = int(time.time())
     return n
 
 
 async def send_owner(http, cfg, st, text: str) -> int:
     """Service message to the owner only."""
-    owners = [cid for cid in list(st.get("subs") or [])
-              if is_owner(st, cid, cfg)]
     n = 0
-    for chat_id in owners:
-        await send(http, cfg, chat_id, text)
+    for chat_id in owner_ids(st, cfg):
+        if await send(http, cfg, chat_id, text):
+            n += 1
         await asyncio.sleep(0.3)
-        n += 1
     return n
 
 
@@ -174,16 +175,27 @@ async def check_portal_quality(http, cfg, st) -> int:
 
 
 async def _mark_removed(http, cfg, st, name, ads, pushed, dl):
-    """A portal returned its full list: rows of this portal that vanished are
-    marked removed, so they disappear from /list. No message is sent."""
+    """Rows of this portal that vanished from its list get a miss counter.
+    After PORTAL_MISS_LIMIT scans in a row without the ad they are marked
+    removed, so they disappear from /list (no message is sent). A partial
+    page read (one missing scan) must not hide a flat."""
     present = {a.key for a in ads}
     cat = st.get("listings") or {}
     now = int(time.time())
+    limit = max(1, int(PORTAL_MISS_LIMIT))
     gone = 0
     for key, row in list(cat.items()):
-        if key in present or not isinstance(row, dict):
+        if not isinstance(row, dict) or row.get("removed"):
             continue
-        if row.get("source") != name or row.get("removed"):
+        if row.get("source") != name:
+            continue
+        if key in present:
+            if row.get("miss"):
+                row["miss"] = 0
+            continue
+        miss = int(row.get("miss") or 0) + 1
+        if miss < limit:
+            row["miss"] = miss
             continue
         row["removed"] = now
         gone += 1
