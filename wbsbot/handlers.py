@@ -7,7 +7,7 @@ import portals
 import re
 import time
 
-from .admin import _admin_text
+from .admin import _admin_text, split_message
 from .callbacks import _handle_callback
 from .commands import cmd_limit, cmd_list, cmd_set, cmd_status, cmd_wbs
 from .keywords import _save_keywords, _search_text
@@ -237,9 +237,12 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
         text = await _admin_text(http, cfg, st)
         kb = _kb([[_btn("🔄 Обновить", "adm")],
                   [_btn("🏠 Мой поиск", "f|home")]])
-        await _show_menu(http, cfg, chat_id, text, kb)
+        parts = split_message(text)
+        await _show_menu(http, cfg, chat_id, parts[0], kb)
+        for chunk in parts[1:]:
+            await send(http, cfg, chat_id, chunk)
     elif cmd == "/set":
-        await cmd_set(http, ucfg, chat_id, rest, st)
+        await cmd_set(http, cfg, chat_id, rest, st)
     else:
         await send(http, ucfg, chat_id, HELP)
     return force

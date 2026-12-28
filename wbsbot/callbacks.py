@@ -1,13 +1,13 @@
 """Inline button callback handlers: dispatcher for callback_query updates."""
 from __future__ import annotations
 
-from .admin import _admin_text
+from .admin import _admin_text, split_message
 from .callbacks_ads import _cb_letter, _cb_mark, answer_callback
 from .callbacks_filters import _handle_filter_cb
 from .catalog import _send_catalog_page
 from .menu_actions import _show_menu
 from .settings import log
-from .telegram import tg_call
+from .telegram import send, tg_call
 from .ui import _btn, _kb
 from .users import _save_tg_user, ensure_subscribed, is_owner
 
@@ -26,8 +26,11 @@ async def _handle_callback(http, cfg, st, cb: dict):
             text = await _admin_text(http, cfg, st)
             kb = _kb([[_btn("🔄 Обновить", "adm")],
                       [_btn("🏠 Мой поиск", "f|home")]])
-            await _show_menu(http, cfg, cid, text, kb,
+            parts = split_message(text)
+            await _show_menu(http, cfg, cid, parts[0], kb,
                              (cb.get("message") or {}).get("message_id"))
+            for chunk in parts[1:]:
+                await send(http, cfg, cid, chunk)
         return
     if data.startswith("f|"):
         await answer_callback(http, cfg, cb)
