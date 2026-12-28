@@ -65,6 +65,24 @@ def load_state() -> dict:
     return st
 
 
+def state_problems() -> list[str]:
+    """Unreadable state.json when even the backup cannot help. A missing file
+    is a fresh start and is not a problem."""
+    if not STATE_PATH.exists():
+        return []
+    try:
+        _read_state_file(STATE_PATH)
+        return []
+    except (json.JSONDecodeError, OSError, ValueError) as exc:
+        err = exc
+    try:
+        _read_state_file(STATE_BACKUP_PATH)
+        return []
+    except (json.JSONDecodeError, OSError, ValueError):
+        pass
+    return [f"state.json unreadable ({err}) and backup is missing or unreadable"]
+
+
 def normalize_portal_rows(st: dict) -> None:
     """Fix stored rows from portals whose district/WBS parsing changed."""
     rows = st.get("listings") or {}
