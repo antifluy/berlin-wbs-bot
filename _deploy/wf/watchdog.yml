@@ -1,0 +1,60 @@
+name: watchdog
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      chain:
+        description: "Start the next run when this one ends (false = stop watchdog)"
+        type: string
+        default: "true"
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: watchdog
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: deps
+        run: pip install httpx
+
+      - name: state repo
+        env:
+          STATE_DEPLOY_KEY: ${{ secrets.STATE_DEPLOY_KEY }}
+          STATE_REPO: antifluy/berlin-wbs-bot-state
+        run: bash .github/scripts/state_clone.sh
+
+      - name: check
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python watchdog.py
+
+      - name: persist watchdog
+        if: always()
+        run: bash .github/scripts/watchdog_save.sh
+
+      - name: next watchdog
+        # GitHub cron fires unreliably here, so watchdog starts the next run
+        # itself. It waits about 27 minutes first, so checks repeat roughly
+        # every 30 minutes like the old schedule.
+        if: always() && (github.event_name != 'workflow_dispatch' || inputs.chain != 'false')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |-
+          sleep 1650
+          bash .github/scripts/dispatch.sh watchdog.yml 3 5

@@ -1,0 +1,125 @@
+name: flatbot
+
+on:
+  schedule:
+    # Every 10 minutes: GitHub keeps one running and one pending run in the
+    # flatbot concurrency group, so a fresh run starts right after the current
+    # one ends instead of waiting for the next hourly cron.
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      chain:
+        description: "Start the next run when this one ends (false = stop the bot)"
+        type: string
+        default: "true"
+
+concurrency:
+  group: flatbot
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    # GitHub kills a job at 6h. flatbot.py --loop stops by itself after
+    # LOOP_MAX_SEC (5h25m), then state is committed. The next scheduled or
+    # queued run starts right after and keeps the bot online 24/7.
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: deps
+        run: |-
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: state repo
+        env:
+          STATE_DEPLOY_KEY: ${{ secrets.STATE_DEPLOY_KEY }}
+          STATE_REPO: antifluy/berlin-wbs-bot-state
+        run: bash .github/scripts/state_clone.sh
+
+      - name: schedule next run
+        # GitHub cron fires unreliably here, so every run starts the next run
+        # itself. While this run is active, the new run stays pending in the
+        # flatbot concurrency group and starts right after this one ends or is
+        # cancelled. The built-in token may dispatch workflows (actions: write).
+        if: github.event_name != 'workflow_dispatch' || inputs.chain != 'false'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/dispatch.sh flatbot.yml 1 0
+
+      - name: run
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          PYTHONUNBUFFERED: "1"
+          PORTAL_PW: "1"
+          LOOP_MAX_SEC: "19500"
+        run: |-
+          git config user.name "flatbot"
+          git config user.email "flatbot@users.noreply.github.com"
+          # A run queued behind the previous one keeps the old head commit.
+          # Take the freshest branch before starting, otherwise the bot works
+          # on old portals/config and its pushes conflict with newer commits.
+          git fetch -q origin "${GITHUB_REF_NAME}" || true
+          git reset --hard -q "origin/${GITHUB_REF_NAME}" || true
+          # The reset above restores public config.json / portals.json. Take the
+          # runtime copies from the private state repo only after it, otherwise
+          # settings changed through the bot would be lost.
+          for f in config.json portals.json; do
+            if [ -f "$STATE_DIR/$f" ]; then cp "$STATE_DIR/$f" "$f"; fi
+          done
+          # Smoke check: a broken commit, broken config, broken portals.json or
+          # unreadable state must fail here, with an alert, before the bot starts.
+          python -m compileall -q wbsbot portals flatbot.py watchdog.py
+          python -m wbsbot.smoke
+          snapshot() {
+            bash .github/scripts/state_snapshot.sh "$1 state" || echo "state snapshot push failed"
+          }
+          python flatbot.py --loop &
+          BOT_PID=$!
+          while kill -0 "$BOT_PID" 2>/dev/null; do
+            sleep 120
+            kill -0 "$BOT_PID" 2>/dev/null || break
+            snapshot "state snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          done
+          wait "$BOT_PID"
+
+      - name: persist state
+        if: always()
+        run: |-
+          rc=0
+          ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          if [ -n "$STATE_DIR" ] && [ -f "$STATE_DIR/state.json" ]; then
+            if ! bash .github/scripts/state_snapshot.sh "state $ts"; then rc=1; fi
+          fi
+          if [ "$rc" != 0 ]; then
+            echo "push failed after 3 attempts" >&2
+            exit 1
+          fi
+
+      - name: next run
+        # The early dispatch may have failed, or the pending run could have
+        # been replaced. Queue one more run so the bot continues after the
+        # current run ends, even after a failure.
+        if: always() && (github.event_name != 'workflow_dispatch' || inputs.chain != 'false')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/dispatch.sh flatbot.yml 3 5
+
+      - name: alert on failure
+        if: failure()
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |-
+          python flatbot.py --alert "⚠️ Задание flatbot завершилось с ошибкой. Проверь Actions → flatbot." || true
