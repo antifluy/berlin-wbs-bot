@@ -12,6 +12,9 @@ on:
         required: false
         default: "degewo"
 
+permissions:
+  contents: read
+
 jobs:
   probe:
     runs-on: ubuntu-latest
@@ -24,11 +27,13 @@ jobs:
       - run: pip install -r requirements.txt
       - env:
           PYTHONUNBUFFERED: "1"
+          MODE: ${{ inputs.mode }}
+          PORTAL: ${{ inputs.portal }}
         run: |
-          case "${{ inputs.mode }}" in
+          case "$MODE" in
             probe-all)    python flatbot.py --probe-all ;;
             discover-all) python flatbot.py --discover-all ;;
-            probe)        python flatbot.py --probe "${{ inputs.portal }}" ;;
-            discover)     python flatbot.py --discover "${{ inputs.portal }}" ;;
-            *)            echo "unknown mode: ${{ inputs.mode }}"; exit 1 ;;
+            probe)        python flatbot.py --probe "$PORTAL" ;;
+            discover)     python flatbot.py --discover "$PORTAL" ;;
+            *)            echo "unknown mode: $MODE"; exit 1 ;;
           esac

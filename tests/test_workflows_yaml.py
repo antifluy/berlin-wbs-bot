@@ -44,6 +44,36 @@ class WorkflowYamlTests(unittest.TestCase):
                 self.assertIsInstance(triggers, dict)
                 self.assertIn("workflow_dispatch", triggers)
 
+    def test_flatbot_and_watchdog_have_no_cron_schedule(self):
+        for name in ("flatbot.yml", "watchdog.yml"):
+            with self.subTest(workflow=name):
+                data = yaml.safe_load((WF / name).read_text(encoding="utf-8"))
+                triggers = data.get("on", data.get(True))
+                self.assertNotIn("schedule", triggers)
+                self.assertIn("workflow_dispatch", triggers)
+
+    def test_probe_is_read_only_and_passes_inputs_via_env(self):
+        text = (WF / "probe.yml").read_text(encoding="utf-8")
+        data = yaml.safe_load(text)
+        self.assertEqual(data.get("permissions"), {"contents": "read"})
+        run_block = text[text.index('case "$MODE"'):]
+        self.assertNotIn("${{ inputs.", run_block)
+        self.assertNotIn("${{ inputs.", text[:text.index("permissions:")])
+        self.assertIn("MODE: ${{ inputs.mode }}", text)
+        self.assertIn("PORTAL: ${{ inputs.portal }}", text)
+        self.assertIn('python flatbot.py --probe "$PORTAL"', run_block)
+
+    def test_flatbot_and_watchdog_pass_owner_env(self):
+        for name in ("flatbot.yml", "watchdog.yml"):
+            text = (WF / name).read_text(encoding="utf-8")
+            self.assertIn("OWNER_ID: ${{ secrets.OWNER_ID }}", text, name)
+            self.assertIn("OWNER_IDS: ${{ secrets.OWNER_IDS }}", text, name)
+        flatbot = (WF / "flatbot.yml").read_text(encoding="utf-8")
+        self.assertIn("backoff.sh", flatbot)
+        alert_part = flatbot[flatbot.index("      - name: alert on failure\n"):]
+        self.assertIn("python flatbot.py --alert", alert_part)
+        self.assertIn("state_snapshot.sh", alert_part)
+
     def test_no_hardcoded_secrets(self):
         for path in self.files():
             text = path.read_text(encoding="utf-8")

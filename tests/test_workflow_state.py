@@ -75,10 +75,12 @@ class WorkflowPrivateStateTests(unittest.TestCase):
                      "'.github/workflows/flatbot.yml'",
                      "'.github/workflows/watchdog.yml'",
                      "'.github/workflows/tests.yml'",
+                     "'.github/workflows/probe.yml'",
                      "'flatbot.py'", "'watchdog.py'", "'config.json'",
                      "'portals.json'", "'requirements.txt'"):
             self.assertIn(path, yml)
         self.assertEqual(yml.count("'watchdog.py'"), 2)  # push + pull_request
+        self.assertEqual(yml.count("'.github/workflows/probe.yml'"), 2)
         self.assertIn("pyyaml", yml)
         self.assertNotIn("keepalive", yml)
 
