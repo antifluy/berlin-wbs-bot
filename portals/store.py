@@ -246,6 +246,11 @@ def toggle_intent(name: str, flag: bool) -> bool:
 
 
 def apply_toggles(state: dict) -> list[str]:
+    """Apply the on/off switches saved in state to portals.json.
+
+    The switches stay in state (state["portal_toggles"]), so portal
+    definitions always come from the public portals.json and only the
+    enabled flag is overridden at runtime."""
     intents = state.get("portal_toggles") or {}
     if not intents:
         return []
@@ -257,11 +262,10 @@ def apply_toggles(state: dict) -> list[str]:
         data = load()
         changed = []
         for name, flag in list(intents.items()):
-            if name in data:
-                if bool(data[name].get("enabled")) != bool(flag):
-                    data[name]["enabled"] = bool(flag)
-                    changed.append(name)
-            intents.pop(name, None)
+            node = data.get(name)
+            if isinstance(node, dict) and bool(node.get("enabled")) != bool(flag):
+                node["enabled"] = bool(flag)
+                changed.append(name)
         if changed:
             save(data)
         return changed

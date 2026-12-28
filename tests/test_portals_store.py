@@ -56,6 +56,20 @@ class PortalsStoreTests(unittest.TestCase):
         self.assertFalse(portals.toggle_intent("bad", True))
         self.assertTrue(portals.toggle_intent("good", True))
 
+    def test_apply_toggles_keeps_intents_in_state(self):
+        self.write({"portals": {"demo": {"enabled": True, "kind": "html",
+                                        "url": "https://x/", "card": "article"}}})
+        st = {"portal_toggles": {"demo": False}}
+        changed = portals.apply_toggles(st)
+        self.assertEqual(changed, ["demo"])
+        self.assertFalse(portals.load()["demo"]["enabled"])
+        # The intent stays in state so portals.json always comes from the repo
+        # and the switch survives a fresh checkout.
+        self.assertIn("demo", st["portal_toggles"])
+        self.assertFalse(st["portal_toggles"]["demo"])
+        self.assertEqual(portals.apply_toggles(st), [])
+        self.assertIn("demo", st["portal_toggles"])
+
     def test_config_problems_reports_broken_fields(self):
         problems = portals.config_problems({"demo": {
             "enabled": "yes", "kind": "weird", "pages": 0,
