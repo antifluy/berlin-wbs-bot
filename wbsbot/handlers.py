@@ -200,8 +200,9 @@ async def handle_update(http, cfg, st, upd: dict) -> bool:
                  if (pstats.get(n) or {}).get("status") == "ok")
         ka = st.get("ka_filter_stats") or {}
         ka_labels = (("short_term", "краткосрочные"), ("swap", "обмен"),
-                     ("furnished", "меблированные"), ("wg", "WG"),
-                     ("jobcenter", "запрет Jobcenter"),
+                     ("furnished", "меблированные"), ("wg", "WG/комната"),
+                     ("jobcenter", "не для Jobcenter"),
+                     ("advertiser", "не частник/застройщик"), ("wbs", "WBS"),
                      ("not_berlin", "не из Берлина"))
         ka_rej = [f"{label} {int(ka.get(k) or 0)}"
                   for k, label in ka_labels if int(ka.get(k) or 0)]
