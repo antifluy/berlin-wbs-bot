@@ -54,6 +54,8 @@ class Ad:
     metro_station: str = ""
     posted: int | None = None     # unix ts when the listing was published
     posted_exact: bool = False    # True when the source gave date and time
+    seller_type: str = ""          # "private" | "commercial" | ""
+    seller_name: str = ""          # advertiser name, e.g. Kleinanzeigen profile
 
 
 SOURCE_NAMES = {
