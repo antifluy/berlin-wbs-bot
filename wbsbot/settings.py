@@ -1,299 +1,321 @@
-"""Paths, tunable constants, config.json loading and saving."""
+"""Paths, tunable constants, default config, help text and config.json load/save."""
 from __future__ import annotations
 
+from datetime import timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
 import json
 import logging
 import os
-from pathlib import Path
-from zoneinfo import ZoneInfo
+import sys
+
+from .config_check import sanitize_config as _sanitize_config
+
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+CONFIG_PATH = ROOT / "config.json"
+
+
 STATE_DIR = Path(os.environ.get("STATE_DIR") or ROOT)
-CONFIG_PATH = Path(os.environ.get("CONFIG_PATH") or ROOT / "config.json")
+
+
 STATE_PATH = STATE_DIR / "state.json"
+
+
 STATE_BACKUP_PATH = STATE_DIR / "state.backup.json"
 
-# GitHub Actions: one run lasts up to 6h; the loop stops before that so state
-# is committed and the next run starts without a gap.
-LOOP_MAX_SEC = int(os.environ.get("LOOP_MAX_SEC") or 5 * 3600 + 25 * 60)
-LOOP_POLL_WAIT = 25
-LOOP_STALL_SEC = 600
 
-REQUEST_TIMEOUT = 25
-RUN_BUDGET_SEC = 170  # one scan cycle stops taking new work after ~3 min
+try:
+    BERLIN_TZ = ZoneInfo("Europe/Berlin")
+except Exception:
+    BERLIN_TZ = timezone.utc
 
-HISTORY_DAYS = 45
-MAX_LISTINGS = 5000
-MAX_SEEN = 30000
-STATE_KEEP_DAYS = 45
-GEO_KEEP_DAYS = 180
-
-STATE_SIZE_WARN_BYTES = 4 * 1024 * 1024
-STATE_SIZE_COOLDOWN = 24 * 3600
-
-ALERT_COOLDOWN = 6 * 3600
-JOB_ALERT_COOLDOWN = 30 * 60
-PORTAL_MISS_LIMIT = 2
-
-WBS_CACHE_MAX = 3000
-WBS_KEEP_DAYS = 60
-
-SILENCE_WARN_SEC = 3 * 3600
-
-# Generic sources: how many full scans in a row a listing may be missing.
-SOURCE_MISS_LIMIT = {
-    "kleinanzeigen": 3,
-    "immowelt": 3,
-    "ohne_makler": 3,
-    "wggesucht": 3,
-    "immoscout": 3,
-}
-
-ALIVE_PERIOD_PRIO = 6 * 3600
-ALIVE_PERIOD_OTHER = 24 * 3600
-ALIVE_CHECK_MAX = 40
-ALIVE_TIMEOUT = 12
-
-BERLIN_TZ = ZoneInfo("Europe/Berlin")
-
-WGG_STREETS = Path(__file__).resolve().parent.parent / "data" / "wgg_streets.json"
 
 log = logging.getLogger("flatbot")
+
+
+MAX_PUSH_PER_RUN = 25
+
+
+MAX_PRIORITY_PUSH_PER_RUN = 10
+
+
+RUN_BUDGET_SEC = 420
+
+
+STATE_KEEP_DAYS = 45
+
+
+MAX_SEEN = 20000
+
+
+MAX_LISTINGS = 150
+
+
+REQUEST_TIMEOUT = 15
+
+
+LOOP_MAX_SEC = int(os.environ.get("LOOP_MAX_SEC", "19500"))
+
+
+LOOP_POLL_WAIT = 15
+
+
+ALERT_COOLDOWN = 6 * 3600
+
+
+QUALITY_VERSION = 2
+
+
+GEO_KEEP_DAYS = 180
+
+
+WBS_KEEP_DAYS = 60
+
+
+WBS_CACHE_MAX = 3000
+
+
+STATE_SIZE_WARN_BYTES = 4 * 1024 * 1024
+
+
+OUTBOX_MAX = 150
+
+
+OUTBOX_TTL = 3 * 86400
+
+
+OUTBOX_MAX_TRIES = 20
+
+
+OUTBOX_DRAIN_MAX = 25
+
+
+JOB_ALERT_COOLDOWN = 30 * 60
+
+
+PORTAL_MISS_LIMIT = 2
+
+
+LOOP_STALL_SEC = 600
+
+
+SOURCE_MISS_LIMIT = {"inberlinwohnen": 2, "kleinanzeigen": 3, "immowelt": 3,
+                     "ohne_makler": 3, "wggesucht": 3, "immoscout": 3}
+
+
+IBW_FULL_SCAN_PERIOD = 2 * 3600
+
+
+ALIVE_TIMEOUT = 6.0
+
+
+ALIVE_PERIOD_PRIO = 20 * 60
+
+
+ALIVE_CHECK_MAX = 8
+
+
+ALIVE_GONE_MARKERS = (
+    "anzeige ist nicht mehr verfugbar",
+    "anzeige wurde geloscht",
+    "anzeige nicht gefunden",
+    "anzeige ist leider nicht mehr",
+    "diese anzeige ist nicht mehr",
+    "inserat ist nicht mehr verfugbar",
+    "inserat nicht mehr verfugbar",
+    "wohnung ist nicht mehr verfugbar",
+    "wohnung nicht mehr verfugbar",
+    "objekt nicht mehr verfugbar",
+    "angebot ist nicht mehr verfugbar",
+    "nicht mehr online",
+)
+
 
 DEFAULTS = {
     "bot_token": "",
     "poll_interval_sec": 120,
+    "silent_first_run": True,
     "apply_remind_hours": 12,
-    "daily_summary_hour": 20,
+    "radius_km": 10,
     "household_size": 1,
     "wbs_level": 100,
-    "night_pause_hours": 6,
-    "sources": {
-        "wggesucht": True,
-        "kleinanzeigen": True,
-        "immoscout": False,
-        "immowelt": True,
-        "ohne_makler": True,
-    },
+    "daily_summary_hour": 20,
+    "pages": {"inberlinwohnen": 4, "kleinanzeigen": 3, "wggesucht": 1},
+    "sources": {"inberlinwohnen": True, "kleinanzeigen": True,
+                "wggesucht": False, "immoscout": False,
+                "immowelt": True, "ohne_makler": True},
     "filters": {
-        "max_rent_warm": 650,
         "min_rent_warm": 0,
+        "max_rent_warm": 650,
         "min_rooms": 1.0,
         "max_rooms": 3.0,
-        "min_size_m2": 20.0,
-        "max_size_m2": 50.0,
+        "min_size_m2": 20,
+        "max_size_m2": 50,
         "require_price": True,
         "districts": [],
         "priority_districts": [],
-        "priority_settle_hours": 24,
+        "near_limit_pct": 10,
         "max_walk_min_to_metro": 0,
         "exclude_wg": True,
-        "wbs_ok_only": False,
+        "wbs_ok_only": True,
         "min_jobcenter_chance": "medium",
-        "exclude_keywords": [],
+        "exclude_keywords": ["WG-Zimmer", "Wohngemeinschaft", "Tauschwohnung",
+                             "Wohnungsswap", "Wohnungswap", "Wohnungstausch",
+                             "Untermiete", "Zwischenmiete", "nur an Frauen",
+                             "Seniorenwohnung", "Seniorenresidenz", "Senioren",
+                             "ältere Menschen", "WohnAktiv", "Ruhestand",
+                             "ab 50", "ab 55", "ab 60", "ab 65",
+                             "Studentenwohnheim", "Studierendenwohnheim",
+                             "Wohnheim", "Studis", "Azubis", "Studierende",
+                             "Studenten", "Auszubildende", "besonderem Wohnbedarf",
+                             "möbliertes Zimmer"],
         "require_keywords": [],
-        "near_limit_pct": 0,
     },
 }
 
-# Keys accepted by /set: "str", "flag", "int", "float", "json" or a list.
+
 SETTABLE = {
-    "poll_interval_sec": "int",
-    "apply_remind_hours": "int",
-    "daily_summary_hour": "int",
-    "night_pause_hours": "int",
-    "household_size": "int",
-    "wbs_level": "int",
-    "sources.wggesucht": "flag",
-    "sources.kleinanzeigen": "flag",
-    "sources.immoscout": "flag",
-    "sources.immowelt": "flag",
-    "sources.ohne_makler": "flag",
-    "filters.max_rent_warm": "int",
-    "filters.min_rent_warm": "int",
-    "filters.min_rooms": "float",
-    "filters.max_rooms": "float",
-    "filters.min_size_m2": "float",
-    "filters.max_size_m2": "float",
-    "filters.require_price": "flag",
-    "filters.exclude_wg": "flag",
-    "filters.wbs_ok_only": "flag",
-    "filters.districts": "json",
-    "filters.priority_districts": "json",
-    "filters.priority_settle_hours": "int",
-    "filters.max_walk_min_to_metro": "int",
-    "filters.min_jobcenter_chance": ["any", "low", "medium", "high"],
-    "filters.exclude_keywords": "json",
-    "filters.require_keywords": "json",
-    "filters.near_limit_pct": "int",
+    "poll_interval_sec": int,
+    "silent_first_run": bool,
+    "radius_km": float,
+    "household_size": int,
+    "wbs_level": int,
+    "daily_summary_hour": int,
+    "apply_remind_hours": int,
+    "pages.inberlinwohnen": int,
+    "pages.kleinanzeigen": int,
+    "pages.wggesucht": int,
+    "filters.max_rent_warm": int,
+    "filters.min_rent_warm": int,
+    "filters.min_rooms": float,
+    "filters.max_rooms": float,
+    "filters.min_size_m2": float,
+    "filters.max_size_m2": float,
+    "filters.require_price": bool,
+    "filters.exclude_wg": bool,
+    "filters.wbs_ok_only": bool,
+    "filters.min_jobcenter_chance": str,
+    "filters.districts": list,
+    "filters.priority_districts": list,
+    "filters.max_walk_min_to_metro": int,
+    "filters.near_limit_pct": int,
+    "filters.exclude_keywords": list,
+    "filters.require_keywords": list,
 }
 
 
-def coerce(raw: str, kind):
-    raw = raw.strip()
-    if isinstance(kind, list):
-        val = raw.lower()
-        if val not in kind:
-            raise ValueError("одно из: " + ", ".join(kind))
-        return val
-    if kind == "int":
-        return int(raw)
-    if kind == "float":
-        return float(raw.replace(",", "."))
-    if kind == "flag":
-        val = raw.lower()
-        if val in ("1", "true", "yes", "on", "да", "вкл", "y"):
-            return True
-        if val in ("0", "false", "no", "off", "нет", "выкл", "n"):
-            return False
-        raise ValueError("true или false")
-    if kind == "json":
-        return json.loads(raw)
-    return raw
+HELP = (
+    "Команды:\n"
+    "/filters — текущие фильтры (у каждого подписчика свои)\n"
+    "/set filters.max_rent_warm 650 — поменять значение (только у тебя)\n"
+    "/set filters.districts Mitte,Kreuzberg — районы (пусто = весь Берлин)\n"
+    "/set filters.exclude_keywords WG-Zimmer,Tauschwohnung\n"
+    "/set filters.require_keywords Balkon,Aufzug — обязательные слова (любое из них)\n"
+    "/sources — какие источники включены\n"
+    "/portals — площадки застройщиков и их статус\n"
+    "/portal degewo off — включить/выключить площадку (только владелец)\n"
+    "/portal degewo reset — забыть запомненный URL площадки (только владелец)\n"
+    "Напоминание: нажми «✅ Откликнулся» под квартирой — напоминать не буду.\n"
+    "/now — прогнать проверку сразу\n"
+    "/list — список найденных квартир (кнопки «Скрыть», «Откликнулся», «Письмо» и «Ещё»)\n"
+    "/list 25 — показать больше квартир из списка\n"
+    "/wbs — требования WBS 100 и лимиты Jobcenter\n"
+    "/limit — лимиты Jobcenter и текущий порог цены\n"
+    "/apply — готовый текст письма и список документов\n"
+    "/apply 2 — то же письмо под квартиру №2 из /list\n"
+    "/status — что делает бот и статус всех источников\n"
+    "/menu — меню: мой поиск и критерии\n"
+    "Меню — в синей кнопке «Меню» рядом с полем ввода: «🏠 Мой поиск», «⚙️ Фильтры», «📋 Список квартир», «📝 Письмо», «📊 Статус», «❓ Помощь»\n"
+    "⚙️ Фильтры — меню: цена, площадь, комнаты, районы, метро, WBS, слова\n"
+    "⭐ Приоритетные районы — кнопки с названиями в «⚙️ Фильтры → ⭐ Приоритетные районы»\n"
+    "/set filters.max_walk_min_to_metro 10 — отсев дальше N минут пешком до метро\n"
+    "/set filters.priority_districts Mitte,Pankow — приоритетные районы (⭐ и быстрый пинг)\n"
+    "/set filters.near_limit_pct 10 — «почти подходит»: до +10% к цене (0 = выкл)\n"
+    "/set apply_remind_hours 12 — напоминание об отклике через N часов (0 = выкл)\n"
+    "/pause, /resume\n"
+    "/stats\n"
+    "/admin — админ-панель: подписчики и их Telegram-аккаунты (только владелец)\n"
+    "/stop — отписаться"
+)
 
 
-def set_path(cfg: dict, key: str, value) -> None:
-    parts = key.split(".")
-    node = cfg
-    for part in parts[:-1]:
-        nxt = node.get(part)
-        if not isinstance(nxt, dict):
-            nxt = {}
-            node[part] = nxt
-        node = nxt
-    node[parts[-1]] = value
-
-
-STR_KEYS = {
-    "poll_interval_sec": (60, 3600),
-    "apply_remind_hours": (0, 168),
-    "daily_summary_hour": (-1, 23),
-    "night_pause_hours": (0, 12),
-    "household_size": (1, 5),
-    "wbs_level": (100, 220),
-    "filters.max_rent_warm": (200, 3000),
-    "filters.min_rent_warm": (0, 3000),
-    "filters.min_rooms": (0.5, 10.0),
-    "filters.max_rooms": (0.5, 10.0),
-    "filters.min_size_m2": (5.0, 200.0),
-    "filters.max_size_m2": (5.0, 200.0),
-    "filters.priority_settle_hours": (0, 168),
-    "filters.max_walk_min_to_metro": (0, 60),
-    "filters.near_limit_pct": (0, 50),
-}
-WBS_LEVELS = (100, 140, 160, 180, 220)
-BOOL_KEYS = {
-    "sources.wggesucht", "sources.kleinanzeigen", "sources.immoscout",
-    "sources.immowelt", "sources.ohne_makler", "filters.require_price",
-    "filters.exclude_wg", "filters.wbs_ok_only",
-}
-LIST_KEYS = {
-    "filters.districts", "filters.priority_districts",
-    "filters.exclude_keywords", "filters.require_keywords",
-}
-STR_LIST_KEYS = {
-    "filters.districts", "filters.priority_districts",
-    "filters.exclude_keywords", "filters.require_keywords",
-}
-CHANCE_KEYS = {"filters.min_jobcenter_chance"}
-
-
-def _bad_value(key: str, value) -> bool:
-    if key in BOOL_KEYS:
-        return not isinstance(value, bool)
-    if key in LIST_KEYS:
-        if not isinstance(value, list):
-            return True
-        if key in STR_LIST_KEYS and any(not isinstance(x, str) for x in value):
-            return True
-        return False
-    if key in CHANCE_KEYS:
-        return value not in ("any", "low", "medium", "high")
-    if key in STR_KEYS:
-        lo, hi = STR_KEYS[key]
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return True
-        if isinstance(value, float) and value != value:
-            return True
-        if not (lo <= value <= hi):
-            return True
-        if key == "wbs_level":
-            return int(value) not in WBS_LEVELS
-        return False
-    return False
-
-
-def sanitize_cfg(cfg: dict) -> dict:
-    """Fix broken values in config.json: replace them with defaults and log."""
-    out = json.loads(json.dumps(DEFAULTS))
-    if not isinstance(cfg, dict):
-        log.warning("config.json is not an object, using defaults")
-        return out
-    for key, default in DEFAULTS.items():
-        if isinstance(default, dict):
-            node = cfg.get(key)
-            if not isinstance(node, dict):
-                if key in cfg:
-                    log.warning("config.json: %s is not an object, using defaults", key)
-                continue
-            for sub, sub_default in default.items():
-                full = f"{key}.{sub}"
-                if sub not in node:
-                    continue
-                val = node[sub]
-                if _bad_value(full, val):
-                    log.warning("config.json: bad value for %s, using default %r",
-                                full, sub_default)
-                    continue
-                out[key][sub] = val
-            for sub, val in node.items():
-                if sub not in default:
-                    out[key][sub] = val
+def deep_merge(base: dict, override: dict) -> dict:
+    # Copy nested dicts of base too, so sanitizing cfg never mutates DEFAULTS.
+    out = {k: (dict(v) if isinstance(v, dict) else v) for k, v in base.items()}
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
         else:
-            if key not in cfg:
-                continue
-            val = cfg[key]
-            if key in SETTABLE and _bad_value(key, val):
-                log.warning("config.json: bad value for %s, using default %r",
-                            key, default)
-                continue
-            if key == "bot_token" and not isinstance(val, str):
-                log.warning("config.json: bot_token is not a string, ignored")
-                continue
-            out[key] = val
-    # Ranges that depend on each other.
-    f = out["filters"]
-    if f["min_rent_warm"] > f["max_rent_warm"]:
-        log.warning("config.json: min_rent_warm > max_rent_warm, reset")
-        f["min_rent_warm"] = DEFAULTS["filters"]["min_rent_warm"]
-    if f["min_rooms"] > f["max_rooms"]:
-        log.warning("config.json: min_rooms > max_rooms, reset")
-        f["min_rooms"] = DEFAULTS["filters"]["min_rooms"]
-    if f["min_size_m2"] > f["max_size_m2"]:
-        log.warning("config.json: min_size_m2 > max_size_m2, reset")
-        f["min_size_m2"] = DEFAULTS["filters"]["min_size_m2"]
+            out[k] = v
     return out
+
+
+def sanitize_config(cfg: dict) -> tuple[dict, list[str]]:
+    """Reset broken config values to DEFAULTS; rules live in config_check.py."""
+    return _sanitize_config(cfg, DEFAULTS)
 
 
 def load_config() -> dict:
-    cfg: dict = {}
+    raw: dict = {}
     if CONFIG_PATH.exists():
         try:
-            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            log.warning("config.json unreadable (%s), using defaults", exc)
-            cfg = {}
-    out = sanitize_cfg(cfg)
-    token = str(os.environ.get("BOT_TOKEN") or "").strip()
-    if token:
-        out["bot_token"] = token
-    return out
+            loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as exc:
+            log.warning("config.json unreadable (%s); using defaults", exc)
+            loaded = None
+        if isinstance(loaded, dict):
+            raw = loaded
+        elif loaded is not None:
+            log.warning("config.json must be a JSON object; using defaults")
+    cfg = deep_merge(DEFAULTS, raw)
+    cfg, bad = sanitize_config(cfg)
+    if bad:
+        log.warning("config.json: bad values reset to defaults: %s",
+                    ", ".join(bad))
+    env_token = os.environ.get("BOT_TOKEN") or ""
+    file_token = cfg.get("bot_token") if isinstance(cfg.get("bot_token"), str) else ""
+    cfg["bot_token"] = (env_token or file_token or "").strip()
+    if not cfg["bot_token"] or ":" not in cfg["bot_token"]:
+        sys.exit("BOT_TOKEN missing: set the Actions secret or put it in config.json")
+    return cfg
 
 
-def save_config(cfg: dict) -> None:
-    data = json.loads(json.dumps(cfg))
-    data.pop("bot_token", None)
+def save_config(cfg: dict):
+    """Write user settings to config.json. The env BOT_TOKEN is never written,
+    so /set never stores the token in config.json (the file lives in the
+    private state repo at runtime)."""
+    out = {k: v for k, v in cfg.items() if k != "bot_token"}
+    disk_token = ""
+    if CONFIG_PATH.exists():
+        try:
+            disk_token = str(json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                             .get("bot_token") or "")
+        except (json.JSONDecodeError, OSError):
+            disk_token = ""
+    out["bot_token"] = disk_token
     tmp = CONFIG_PATH.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n",
-                   encoding="utf-8")
+    tmp.write_text(json.dumps(out, indent=2, ensure_ascii=False), encoding="utf-8")
     tmp.replace(CONFIG_PATH)
+
+
+def set_path(cfg: dict, dotted: str, value):
+    parts = dotted.split(".")
+    node = cfg
+    for p in parts[:-1]:
+        node = node.setdefault(p, {})
+    node[parts[-1]] = value
+
+
+def coerce(raw: str, kind):
+    if kind is bool:
+        return raw.strip().lower() in ("1", "true", "yes", "on", "да", "y")
+    if kind is int:
+        return int(float(raw.replace(",", ".")))
+    if kind is float:
+        return float(raw.replace(",", "."))
+    if kind is list:
+        return [p.strip() for p in raw.split(",") if p.strip()]
+    return raw
