@@ -35,7 +35,13 @@ jobs:
       - name: tests
         env:
           BOT_TOKEN: "1:test"
-        run: python -m unittest discover -s tests
+        run: |
+          set +e
+          python -m unittest discover -s tests > "$RUNNER_TEMP/tests.log" 2>&1
+          rc=$?
+          grep -n -A 25 -E "^(FAIL|ERROR):" "$RUNNER_TEMP/tests.log" | head -120
+          tail -n 6 "$RUNNER_TEMP/tests.log"
+          exit $rc
       - name: commit
         run: |-
           git config user.name "deploy-bot"
