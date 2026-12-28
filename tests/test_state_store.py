@@ -132,6 +132,35 @@ class StateStoreTests(unittest.TestCase):
         saved = json.loads(self.state.read_text(encoding="utf-8"))
         self.assertEqual(set(saved["wbs_cache"]), {"u0", "u1"})
 
+    def test_heartbeat_is_sanitized(self):
+        self.state.write_text(json.dumps({"subs": [111], "heartbeat": "x"}),
+                              encoding="utf-8")
+        self.assertEqual(self.load()["heartbeat"], 0)
+        self.state.write_text(json.dumps({"subs": [111], "heartbeat": 12345}),
+                              encoding="utf-8")
+        self.assertEqual(self.load()["heartbeat"], 12345)
+
+    def test_state_problems(self):
+        def problems():
+            with patched("STATE_PATH", self.state), \
+                    patched("STATE_BACKUP_PATH", self.backup):
+                return state_store.state_problems()
+        # Missing state is a fresh start, not a problem.
+        self.assertEqual(problems(), [])
+        self.state.write_text(json.dumps({"subs": [1]}), encoding="utf-8")
+        self.assertEqual(problems(), [])
+        # Broken state with a readable backup is recoverable.
+        self.state.write_text("{broken", encoding="utf-8")
+        self.backup.write_text(json.dumps({"subs": [1]}), encoding="utf-8")
+        self.assertEqual(problems(), [])
+        # Broken state and no usable backup: a real problem.
+        self.backup.write_text("also broken", encoding="utf-8")
+        found = problems()
+        self.assertEqual(len(found), 1)
+        self.assertIn("state.json unreadable", found[0])
+        self.backup.unlink()
+        self.assertEqual(len(problems()), 1)
+
     def test_last_snapshot_ts(self):
         import os
         import subprocess
