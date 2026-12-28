@@ -148,8 +148,12 @@ class ScenarioTests(unittest.TestCase):
             self.assertEqual(
                 len(_user_catalog(self.st, user_cfg(self.st, self.cfg, 222), 222)), 1)
 
-            # 4. Flat disappears from the portal: marked removed, no message.
+            # 4. Flat disappears from the portal: after PORTAL_MISS_LIMIT
+            # scans in a row it is marked removed, no message.
             self.raw_ads = []
+            await run_cycle(http, self.cfg, self.st, portals.NULL_DL)
+            self.assertNotIn("removed", self.st["listings"][key])
+            self.assertEqual(self.st["listings"][key].get("miss"), 1)
             await run_cycle(http, self.cfg, self.st, portals.NULL_DL)
             self.assertTrue(self.st["listings"][key].get("removed"))
             self.assertEqual(len(self.tg.messages), 2)
