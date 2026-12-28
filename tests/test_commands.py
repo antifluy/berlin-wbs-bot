@@ -75,6 +75,24 @@ class CommandTests(BotCase):
         self.assertEqual(self.cfg["poll_interval_sec"], 300)
         self.assertEqual(len(self.saved), 1)
 
+    def test_personal_set_does_not_leak_into_shared_cfg(self):
+        self.st["users"]["111"]["filters"]["max_rent_warm"] = 500
+        self.st["users"]["222"]["filters"]["max_rent_warm"] = 550
+        self.st["users"]["111"]["wbs_level"] = 140
+        self.cfg["wbs_level"] = 100
+        self.cfg["filters"]["max_rent_warm"] = 700
+        before_hh = self.cfg.get("household_size")
+        # /set is always called with the global cfg.
+        asyncio.run(commands_mod.cmd_set(None, self.cfg, 111,
+                                         "household_size 3", self.st))
+        self.assertEqual(self.st["users"]["111"]["household_size"], 3)
+        self.assertIn("только для тебя", self.last_text())
+        # Other personal fields of the user and the shared cfg stay untouched.
+        self.assertEqual(self.cfg["wbs_level"], 100)
+        self.assertEqual(self.cfg["filters"]["max_rent_warm"], 700)
+        self.assertEqual(self.cfg.get("household_size"), before_hh)
+        self.assertEqual(self.st["users"]["222"]["filters"]["max_rent_warm"], 550)
+
     def test_set_global_setting_without_state_is_rejected(self):
         asyncio.run(commands_mod.cmd_set(None, self.cfg, 222,
                                          "poll_interval_sec 300", None))
@@ -187,6 +205,33 @@ class CommandTests(BotCase):
         self.assertIn("@u", text)
         self.assertIn("ID: <code>111</code> · владелец", text)
         self.assertIn("ID: <code>222</code> · подписан", text)
+
+    def test_handler_admin_long_text_is_split(self):
+        for i in range(90):
+            self.st["users"][str(5000 + i)] = {
+                "tg": {"username": f"user{i}", "first_name": "ДлинноеИмя"}}
+        asyncio.run(handle_update(None, self.cfg, self.st, self.msg("/admin", 111)))
+        first = [p for m, p in self.tg_calls if m == "sendMessage"]
+        rest = [(text, kb) for cid, text, kb in self.sent if cid == 111]
+        texts = [p["text"] for p in first] + [text for text, _ in rest]
+        self.assertGreaterEqual(len(texts), 2)
+        for text in texts:
+            self.assertLessEqual(len(text), 3800)
+        self.assertEqual(first[0]["chat_id"], 111)
+        self.assertIn("Админ-панель", first[0]["text"])
+        self.assertIn("reply_markup", first[0])
+        self.assertIsNone(rest[0][1])
+        joined = "".join(texts)
+        self.assertIn("5000", joined)
+        self.assertIn("5089", joined)
+
+    def test_split_message_keeps_short_text_whole(self):
+        from wbsbot.admin import split_message
+        self.assertEqual(split_message("a\nb", 100), ["a\nb"])
+        parts = split_message("\n".join(["x" * 50] * 10), 120)
+        self.assertTrue(all(len(p) <= 120 for p in parts))
+        self.assertEqual("\n".join(parts).replace("\n", ""), "x" * 500)
+        self.assertEqual(split_message("y" * 250, 100), ["y" * 100] * 2 + ["y" * 50])
 
     def test_handler_portals_sources_stats_and_help(self):
         self.st["portal_stats"] = {"degewo": {"status": "ok", "count": 3,
