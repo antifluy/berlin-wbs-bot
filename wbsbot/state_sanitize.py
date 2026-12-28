@@ -263,6 +263,7 @@ def sanitize_state(st) -> dict:
                                if isinstance(st.get("daily_summary_day"), str)
                                else "")
     st["last_run"] = to_int(st.get("last_run"))
+    st["heartbeat"] = to_int(st.get("heartbeat"))
     st["next_cycle_at"] = to_int(st.get("next_cycle_at"))
     st["ibw_full_scan"] = _bool(st.get("ibw_full_scan"))
     st["ibw_digest_sent"] = _bool(st.get("ibw_digest_sent"))
