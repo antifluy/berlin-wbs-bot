@@ -9,94 +9,11 @@ import random
 import re
 import time
 
-from ..ads import Ad, BASE_HEADERS, KA_BASE, SOURCE_NAMES, SourceError, _ad_is_berlin, _district, _euro, _parse_posted, _size_rooms
+from ..ads import Ad, BASE_HEADERS, KA_BASE, SOURCE_NAMES, SourceError, _district, _euro, _parse_posted, _size_rooms
 from ..settings import REQUEST_TIMEOUT, log
-from ..util import _fold
-from ..wbs import is_wg, parse_wbs_detail
-
-
-_KA_SWAP_RE = re.compile(
-    r"\btauschwohnung\w*|\bwohnungss?wap\w*|\bwohnungstausch\w*"
-    r"|\btauschangebot\w*|\btausch\b|\btausche\b|\bzum\s+tausch\b"
-    r"|\bwohnung\s+zu\s+tauschen\b",
-    re.I,
-)
-
-
-_KA_NO_SWAP_RE = re.compile(
-    r"\bkein(?:en)?\s+tausch\w*|\bnicht\s+zum\s+tausch\b|\btausch\s+nicht\b",
-    re.I,
-)
-
-
-_KA_SHORT_TERM_RE = re.compile(
-    r"\bzwischenmiete\w*|\bzwischenvermietung\w*|\buntermiete\w*|\buntervermietung\w*"
-    r"|\bkurzzeit\w*|\bkurzfristig\w*|\bferienwohnung\w*|\bferienapartment\w*"
-    r"|\bmonteurzimmer\b|\bmonteurwohnung\w*|\bairbnb\b|\bbefristet\w*"
-    r"|\btemporar\w*|\bprobe-?wohnen\b"
-    r"|\bfur\s+(?:max\.?|maximal|ca\.?|circa)?\s*\d+\s*(?:monate|monaten|wochen)\b"
-    r"|\b\d{1,2}\.\d{1,2}\.\s*(?:-|–|—|bis)\s*\d{1,2}\.\d{1,2}\."
-    r"|\b(?:januar|februar|marz|april|mai|juni|juli|august|september|oktober|november|dezember)"
-    r"\s*(?:-|–|—|bis)\s*(?:\d{1,2}\.?\s*)?(?:januar|februar|marz|april|mai|juni|juli|august|september|oktober|november|dezember)\b"
-    r"|\b\d{1,2}\.\s*(?:januar|februar|marz|april|mai|juni|juli|august|september|oktober|november|dezember)"
-    r"\s*(?:-|–|—|bis)\s*\d{1,2}\.",
-    re.I,
-)
-
-
-_KA_FURNISHED_RE = re.compile(
-    r"\bmobliert\w*|\bteilmobliert\w*|\bvollmobliert\w*|\bteilsmobliert\w*"
-    r"|\bhalbmobliert\w*|\b(?:teil|voll|teils|halb)\s+mobliert\w*"
-    r"|\bmit\s+mobeln\b|\bfurnished\b",
-    re.I,
-)
-
-
-_KA_UNFURNISHED_RE = re.compile(
-    r"\b(?:unmobliert\w*|nicht\s+mobliert\w*|kein\s+mobliert\w*|ohne\s+mobeln?)\b",
-    re.I,
-)
-
-
-_KA_JC_REJECT_RE = re.compile(
-    r"\bkein(?:e|en|er)?\s+(?:jobcenter|jc|hartz(?:\s*(?:iv|4))?|alg\s*(?:i+|2|ii)"
-    r"|burger(?:geld)?|sozialhilfe|sozialamt|mieter\s+mit\s+jobcenter"
-    r"|mietubernahme|ubernahme\s+der\s+miete)\b"
-    r"|\bjobcenter\s+(?:wird\s+)?(?:nicht|abgelehnt|ubernimmt\s+nicht)\b"
-    r"|\bnicht\s+(?:an\s+)?(?:uber\s+)?(?:das\s+)?jobcenter\b"
-    r"|\bhartz\s*(?:iv|4)\s+(?:nicht|nein|unerwunscht|verboten)\b",
-    re.I,
-)
-
-
-def _ka_reject_reason(ad: Ad) -> str:
-    """Reason why a Kleinanzeigen ad is not a long-term empty flat for
-    Jobcenter, or '' when it fits."""
-    raw = " ".join(filter(None, [ad.title, ad.body, ad.district]))
-    raw = raw.replace("–", "-").replace("—", "-")
-    hay = _fold(raw)
-    if not hay:
-        return ""
-    if not _ad_is_berlin(ad):
-        return "not_berlin"
-    if _KA_SWAP_RE.search(_KA_NO_SWAP_RE.sub(" ", hay)):
-        return "swap"
-    if _KA_SHORT_TERM_RE.search(hay):
-        return "short_term"
-    if _KA_JC_REJECT_RE.search(hay):
-        return "jobcenter"
-    if is_wg(ad):
-        return "wg"
-    clean = _KA_UNFURNISHED_RE.sub(" ", hay)
-    if _KA_FURNISHED_RE.search(clean):
-        return "furnished"
-    return ""
-
-
-def _ka_eligible(ad: Ad) -> bool:
-    """Kleinanzeigen: only long-term, unfurnished/empty flats that Jobcenter
-    can rent; drop short-term, swap, sublet, furnished and anti-Jobcenter ads."""
-    return not _ka_reject_reason(ad)
+from ..wbs import parse_wbs_detail
+from .ka_rules import (KA_CACHE_VERSION, _ka_detail_price, _ka_eligible,
+                       _ka_postertype, _ka_reject_reason, _ka_seller_types)
 
 
 KA_EXTRA_QUERIES = ("unmobliert", "nachmieter")
@@ -114,9 +31,8 @@ def _ka_search_url(page: int, keyword: str = "") -> str:
     return f"{base}/{tail}"
 
 
-async def _ka_fetch_detail(http, ad: Ad, dl) -> str | None:
-    """Full description text of one Kleinanzeigen ad (the listing card is
-    often truncated)."""
+async def _ka_fetch_detail(http, ad: Ad, dl) -> tuple[str, str, str] | None:
+    """Description text, seller type and seller name of one Kleinanzeigen ad."""
     if dl.expired() or dl.left() < 10:
         return None
     try:
@@ -125,10 +41,19 @@ async def _ka_fetch_detail(http, ad: Ad, dl) -> str | None:
         if r.status_code == 200:
             soup = BeautifulSoup(r.text, "html.parser")
             el = soup.select_one("#viewad-description-text")
+            txt = ""
             if el is not None:
-                txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True))
-                if txt:
-                    return txt[:4000]
+                txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True))[:4000]
+            post = soup.select_one(".userprofile-teaser--postertype")
+            box = post if post is not None else soup.select_one(
+                "#vip-userprofile, .userprofile-teaser.is-active")
+            stype = _ka_postertype(
+                box.get_text(" ", strip=True)[:300] if box is not None else "")
+            prof = soup.select_one("#vip-userprofile h2")
+            sname = (re.sub(r"\s+", " ", prof.get_text(" ", strip=True))[:120]
+                     if prof is not None else "")
+            if txt or stype:
+                return txt, stype, sname
     except Exception as exc:
         log.info("ka detail failed %s: %s", ad.url, str(exc)[:80])
     finally:
@@ -145,8 +70,8 @@ async def kleinanzeigen(http, cfg, dl, st: dict | None = None) -> list[Ad]:
             cache.pop(k, None)
     ka_stats = {"ts": now, "cards": 0, "kept": 0, "rejected": 0,
                 "short_term": 0, "swap": 0, "furnished": 0, "wg": 0,
-                "jobcenter": 0, "not_berlin": 0, "detail_checked": 0,
-                "detail_rejected": 0, "detail_cached": 0}
+                "jobcenter": 0, "advertiser": 0, "wbs": 0, "not_berlin": 0,
+                "detail_checked": 0, "detail_rejected": 0, "detail_cached": 0}
     if st is not None:
         st["ka_filter_stats"] = ka_stats
     specs = [(page, "") for page in range(1, pages + 1)]
@@ -163,9 +88,12 @@ async def kleinanzeigen(http, cfg, dl, st: dict | None = None) -> list[Ad]:
         if r.status_code != 200:
             raise SourceError(f"kleinanzeigen HTTP {r.status_code}")
         soup = BeautifulSoup(r.text, "html.parser")
+        sellers = _ka_seller_types(r.text)
         for art in soup.select("li[data-adid], article.aditem"):
             adid = (art.get("data-adid") or "").strip()
-            a = art.select_one("a[href*='/s-anzeige/']") or art.select_one("h2 a")
+            a = (art.select_one(".adlist--item--boldtitle a, h2 a, "
+                                "a.aditem-main--middle--link")
+                 or art.select_one("a[href*='/s-anzeige/']"))
             href = (art.get("data-href") or (a.get("href") if a is not None else "")
                     or "").strip()
             if not adid or not href or adid in seen_ids:
@@ -173,7 +101,8 @@ async def kleinanzeigen(http, cfg, dl, st: dict | None = None) -> list[Ad]:
             seen_ids.add(adid)
             title_el = (a or art.select_one("h2 a")
                         or art.select_one(".aditem-main--middle--description"))
-            loc_el = art.select_one(".aditem-main--top--left")
+            loc_el = art.select_one(".adlist--item--info--location, "
+                                    ".aditem-main--top--left")
             price_el = art.select_one(
                 ".adlist--item--price, .aditem-main--middle--price-shipping--price")
             body = art.get_text(" ", strip=True)
@@ -203,6 +132,7 @@ async def kleinanzeigen(http, cfg, dl, st: dict | None = None) -> list[Ad]:
                 developer=SOURCE_NAMES["kleinanzeigen"],
                 posted=pp[0] if pp else None,
                 posted_exact=bool(pp[1]) if pp else False,
+                seller_type=sellers.get(adid, ""),
             )
             ka_stats["cards"] += 1
             reason = _ka_reject_reason(ad)
@@ -211,7 +141,8 @@ async def kleinanzeigen(http, cfg, dl, st: dict | None = None) -> list[Ad]:
                 ka_stats[reason] += 1
                 continue
             cached = cache.get(ad.key)
-            if isinstance(cached, dict) and now - int(cached.get("ts") or 0) <= 7 * 86400:
+            if (isinstance(cached, dict) and cached.get("v") == KA_CACHE_VERSION
+                    and now - int(cached.get("ts") or 0) <= 7 * 86400):
                 ka_stats["detail_cached"] += 1
                 if not cached.get("ok"):
                     ka_stats["rejected"] += 1
@@ -223,38 +154,55 @@ async def kleinanzeigen(http, cfg, dl, st: dict | None = None) -> list[Ad]:
                 ad.wbs_special = bool(cached.get("special"))
                 if cached.get("wbs"):
                     ad.wbs = str(cached.get("wbs"))
+                if cached.get("price"):
+                    ad.price = int(cached["price"])
                 out.append(ad)
                 ka_stats["kept"] += 1
                 continue
-            detail = await _ka_fetch_detail(http, ad, dl)
+            res = await _ka_fetch_detail(http, ad, dl)
+            detail = ""
+            if res is not None:
+                detail, stype, sname = res
+                if stype:
+                    ad.seller_type = stype
+                if sname:
+                    ad.seller_name = sname
             if detail:
                 ka_stats["detail_checked"] += 1
                 ad.body = (detail + " " + ad.body)[:4000]
+                dprice = _ka_detail_price(detail)
+                if dprice and (not ad.price or dprice > ad.price):
+                    ad.price = dprice
                 label, special = parse_wbs_detail(detail)
                 ad.wbs_label = ad.wbs_label or label
                 ad.wbs_special = bool(ad.wbs_special or special)
-                reason = _ka_reject_reason(ad)
-                if reason:
-                    ka_stats["detail_rejected"] += 1
-                    ka_stats["rejected"] += 1
-                    ka_stats[reason] += 1
-                    cache[ad.key] = {"ts": now, "ok": False, "reason": reason,
-                                     "label": ad.wbs_label,
-                                     "special": bool(ad.wbs_special)}
-                    continue
                 low = f"{ad.title} {detail}".lower()
                 if re.search(r"wbs[^.|]{0,25}(nicht erforderlich|nicht nötig|\bnein\b)", low):
                     ad.wbs = "none"
                 elif re.search(r"\bwbs\b", low):
                     ad.wbs = "required"
-                if st is not None:
-                    st.setdefault("wbs_cache", {})[ad.url] = {
-                        "label": ad.wbs_label, "special": bool(ad.wbs_special),
-                        "ts": now}
-                cache[ad.key] = {"ts": now, "ok": True, "reason": "",
+            if res is not None or ad.seller_type:
+                reason = _ka_reject_reason(ad, checked=True)
+                if reason:
+                    ka_stats["detail_rejected"] += 1
+                    ka_stats["rejected"] += 1
+                    ka_stats[reason] += 1
+                    if res is not None:
+                        cache[ad.key] = {"v": KA_CACHE_VERSION, "ts": now,
+                                         "ok": False, "reason": reason,
+                                         "label": ad.wbs_label,
+                                         "special": bool(ad.wbs_special)}
+                    continue
+            if detail and st is not None:
+                st.setdefault("wbs_cache", {})[ad.url] = {
+                    "label": ad.wbs_label, "special": bool(ad.wbs_special),
+                    "ts": now}
+            if res is not None:
+                cache[ad.key] = {"v": KA_CACHE_VERSION, "ts": now,
+                                 "ok": True, "reason": "",
                                  "label": ad.wbs_label,
                                  "special": bool(ad.wbs_special),
-                                 "wbs": ad.wbs}
+                                 "wbs": ad.wbs, "price": ad.price}
             out.append(ad)
             ka_stats["kept"] += 1
         await asyncio.sleep(1.0 + random.random())
