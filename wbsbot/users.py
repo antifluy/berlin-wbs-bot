@@ -121,23 +121,58 @@ def _user_key_map(st: dict, field: str, chat_id) -> dict:
     return node
 
 
-def is_owner(st: dict, chat_id, cfg: dict | None = None) -> bool:
-    if chat_id is None:
-        return False
-    ids: set[str] = set()
+def env_owner_ids() -> list[int]:
+    """Owner chat ids from the OWNER_ID / OWNER_IDS environment variables."""
+    out: list[int] = []
     for env_key in ("OWNER_ID", "OWNER_IDS"):
-        for part in str(os.environ.get(env_key) or "").replace(";", ",").split(","):
-            if part.strip():
-                ids.add(part.strip())
+        raw = str(os.environ.get(env_key) or "").replace(";", ",")
+        for part in raw.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                cid = int(part)
+            except ValueError:
+                continue
+            if cid not in out:
+                out.append(cid)
+    return out
+
+
+def owner_ids(st: dict, cfg: dict | None = None) -> list[int]:
+    """Owner chat ids for the owner-only messages: state, config, env."""
+    out: list[int] = []
+
+    def add(value) -> None:
+        try:
+            cid = int(str(value).strip())
+        except (TypeError, ValueError):
+            return
+        if cid not in out:
+            out.append(cid)
+
     for key in ("owner_id", "owner_ids"):
         val = (cfg or {}).get(key)
         if isinstance(val, (list, tuple)):
-            ids.update(str(x).strip() for x in val if str(x).strip())
-        elif val is not None and str(val).strip():
-            ids.add(str(val).strip())
+            for item in val:
+                add(item)
+        elif val is not None:
+            add(val)
     if st.get("owner_id") not in (None, ""):
-        ids.add(str(st.get("owner_id")))
-    return str(chat_id) in ids
+        add(st.get("owner_id"))
+    for cid in env_owner_ids():
+        add(cid)
+    return out
+
+
+def is_owner(st: dict, chat_id, cfg: dict | None = None) -> bool:
+    if chat_id is None:
+        return False
+    try:
+        wanted = int(str(chat_id).strip())
+    except (TypeError, ValueError):
+        return False
+    return wanted in owner_ids(st, cfg)
 
 
 def _users_sig(st: dict) -> str:

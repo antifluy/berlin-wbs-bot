@@ -10,8 +10,8 @@ import portals
 
 from .health import send_alert
 from .logs import setup_logging
-from .runtime import loop_mode, one_pass
-from .settings import REQUEST_TIMEOUT, load_config
+from .runtime import loop_mode
+from .settings import JOB_ALERT_COOLDOWN, REQUEST_TIMEOUT, load_config
 from .state_store import load_state, save_state
 
 
@@ -29,8 +29,6 @@ def main():
         elif "--probe" in args:
             i = args.index("--probe")
             asyncio.run(portals.probe(args[i + 1] if i + 1 < len(args) else ""))
-        elif "--loop" in args:
-            asyncio.run(loop_mode())
         elif "--alert" in args:
             i = args.index("--alert")
             text = args[i + 1] if i + 1 < len(args) else "flatbot: ошибка задания"
@@ -42,12 +40,15 @@ def main():
                         follow_redirects=True,
                         timeout=httpx.Timeout(REQUEST_TIMEOUT)) as http:
                     n = await send_alert(http, cfg, st, html.escape(text),
-                                         key="job", cooldown=0, force=True)
+                                         key="job",
+                                         cooldown=JOB_ALERT_COOLDOWN)
                 save_state(st)
                 print("alert sent to", n, "chat(s)")
 
             asyncio.run(_alert())
         else:
-            asyncio.run(one_pass())
+            # Production mode; a previous single-pass mode was removed so
+            # there is only one code path that runs the bot.
+            asyncio.run(loop_mode())
     except KeyboardInterrupt:
         pass

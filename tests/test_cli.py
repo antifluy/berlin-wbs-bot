@@ -51,17 +51,17 @@ class CliTests(unittest.TestCase):
                 self.addCleanup(ctx.__exit__, None, None, None)
             cli.main()
 
-    def test_no_args_runs_one_pass(self):
-        self.run_main([], one_pass=self.recorder("one_pass"))
-        self.assertEqual([c[0] for c in self.calls], ["one_pass"])
+    def test_no_args_runs_loop_mode(self):
+        self.run_main([], loop_mode=self.recorder("loop_mode"))
+        self.assertEqual([c[0] for c in self.calls], ["loop_mode"])
 
     def test_loop_flag_runs_loop_mode(self):
         self.run_main(["--loop"], loop_mode=self.recorder("loop_mode"))
         self.assertEqual([c[0] for c in self.calls], ["loop_mode"])
 
-    def test_unknown_args_run_one_pass(self):
-        self.run_main(["--whatever"], one_pass=self.recorder("one_pass"))
-        self.assertEqual([c[0] for c in self.calls], ["one_pass"])
+    def test_unknown_args_run_loop_mode(self):
+        self.run_main(["--whatever"], loop_mode=self.recorder("loop_mode"))
+        self.assertEqual([c[0] for c in self.calls], ["loop_mode"])
 
     def test_probe_flags(self):
         with mock.patch.object(portals, "probe", new=self.recorder("probe")), \
@@ -115,7 +115,8 @@ class CliTests(unittest.TestCase):
         self.assertIs(cfg, self.cfg)
         self.assertIs(st, self.st)
         self.assertEqual(text, "сбой &lt;b&gt; &amp; всё")
-        self.assertEqual(kwargs, {"key": "job", "cooldown": 0, "force": True})
+        self.assertEqual(kwargs, {"key": "job",
+                                  "cooldown": cli.JOB_ALERT_COOLDOWN})
         self.assertEqual(saved, [self.st])
 
     def test_alert_without_text_uses_default(self):
@@ -140,7 +141,7 @@ class CliTests(unittest.TestCase):
     def test_keyboard_interrupt_is_silent(self):
         async def boom():
             raise KeyboardInterrupt()
-        self.run_main([], one_pass=boom)
+        self.run_main([], loop_mode=boom)
         self.assertEqual(self.calls, [])
 
 
