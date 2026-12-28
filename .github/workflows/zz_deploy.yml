@@ -28,6 +28,7 @@ jobs:
           cat _deploy/part*.b64 | base64 -d > "$RUNNER_TEMP/payload.tar.xz"
           tar -xJf "$RUNNER_TEMP/payload.tar.xz"
           rm -rf _deploy
+          mv .github/workflows/zz_deploy.yml "$RUNNER_TEMP/zz_deploy.yml"
           ls -la wbsbot/state_sanitize.py wbsbot/smoke.py .github/scripts/dispatch.sh scripts/check.sh
       - name: deps
         run: pip install httpx beautifulsoup4 pyyaml
