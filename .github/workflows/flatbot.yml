@@ -46,20 +46,7 @@ jobs:
         env:
           STATE_DEPLOY_KEY: ${{ secrets.STATE_DEPLOY_KEY }}
           STATE_REPO: antifluy/berlin-wbs-bot-state
-        run: |-
-          # Subscriber data lives in a private repo; this public repo has code.
-          install -m 700 -d "$HOME/.ssh"
-          printf '%s\n' "$STATE_DEPLOY_KEY" > "$HOME/.ssh/state_key"
-          chmod 600 "$HOME/.ssh/state_key"
-          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$HOME/.ssh/known_hosts"
-          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/state_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
-          echo "GIT_SSH_COMMAND=$GIT_SSH_COMMAND" >> "$GITHUB_ENV"
-          rm -rf "$RUNNER_TEMP/state"
-          git clone -q "git@github.com:${STATE_REPO}.git" "$RUNNER_TEMP/state"
-          git -C "$RUNNER_TEMP/state" config user.name "flatbot"
-          git -C "$RUNNER_TEMP/state" config user.email "flatbot@users.noreply.github.com"
-          echo "STATE_DIR=$RUNNER_TEMP/state" >> "$GITHUB_ENV"
-          python -c 'import json, sys; st = json.load(open(sys.argv[1], encoding="utf-8")); print("state loaded: subs=%d listings=%d" % (len(st.get("subs") or []), len(st.get("listings") or {})))' "$RUNNER_TEMP/state/state.json"
+        run: bash .github/scripts/state_clone.sh
 
       - name: schedule next run
         # GitHub cron fires unreliably here, so every run starts the next run
@@ -70,14 +57,7 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |-
-          code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/flatbot.yml/dispatches" \
-            -d '{"ref":"main"}') || code=000
-          echo "early next-run dispatch: HTTP $code"
-          [ "$code" = "204" ]
+        run: bash .github/scripts/dispatch.sh flatbot.yml 1 0
 
       - name: run
         env:
@@ -99,11 +79,10 @@ jobs:
           for f in config.json portals.json; do
             if [ -f "$STATE_DIR/$f" ]; then cp "$STATE_DIR/$f" "$f"; fi
           done
-          # Smoke check: a broken commit or broken config must fail here, with
-          # an alert, before the bot starts. load_config() resets bad values
-          # to defaults, so only real code errors stop this step.
+          # Smoke check: a broken commit, broken config, broken portals.json or
+          # unreadable state must fail here, with an alert, before the bot starts.
           python -m compileall -q wbsbot portals flatbot.py watchdog.py
-          python -c "import wbsbot.cli, portals; from wbsbot.settings import load_config; load_config(); print('smoke ok')"
+          python -m wbsbot.smoke
           snapshot() {
             bash .github/scripts/state_snapshot.sh "$1 state" || echo "state snapshot push failed"
           }
@@ -136,19 +115,7 @@ jobs:
         if: always() && (github.event_name != 'workflow_dispatch' || inputs.chain != 'false')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |-
-          for i in 1 2 3; do
-            code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/flatbot.yml/dispatches" \
-              -d '{"ref":"main"}') || code=000
-            echo "next-run dispatch: HTTP $code"
-            if [ "$code" = "204" ]; then exit 0; fi
-            sleep 5
-          done
-          echo "next-run dispatch failed" >&2
-          exit 1
+        run: bash .github/scripts/dispatch.sh flatbot.yml 3 5
 
       - name: alert on failure
         if: failure()

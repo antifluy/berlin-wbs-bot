@@ -29,25 +29,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: install
+      - name: deps
         run: pip install httpx
 
       - name: state repo
         env:
           STATE_DEPLOY_KEY: ${{ secrets.STATE_DEPLOY_KEY }}
           STATE_REPO: antifluy/berlin-wbs-bot-state
-        run: |
-          install -m 700 -d "$HOME/.ssh"
-          printf '%s\n' "$STATE_DEPLOY_KEY" > "$HOME/.ssh/state_key"
-          chmod 600 "$HOME/.ssh/state_key"
-          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$HOME/.ssh/known_hosts"
-          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/state_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
-          echo "GIT_SSH_COMMAND=$GIT_SSH_COMMAND" >> "$GITHUB_ENV"
-          rm -rf "$RUNNER_TEMP/state"
-          git clone -q "git@github.com:${STATE_REPO}.git" "$RUNNER_TEMP/state"
-          git -C "$RUNNER_TEMP/state" config user.name "flatbot"
-          git -C "$RUNNER_TEMP/state" config user.email "flatbot@users.noreply.github.com"
-          echo "STATE_DIR=$RUNNER_TEMP/state" >> "$GITHUB_ENV"
+        run: bash .github/scripts/state_clone.sh
 
       - name: check
         env:
@@ -57,27 +46,7 @@ jobs:
 
       - name: persist watchdog
         if: always()
-        run: |
-          # watchdog.json (alert cooldown) lives in the private state repo, so
-          # the public repo is never changed by a watchdog run.
-          if [ -z "$STATE_DIR" ] || [ ! -f "$STATE_DIR/watchdog.json" ]; then
-            echo "no watchdog.json to save"
-            exit 0
-          fi
-          cp "$STATE_DIR/watchdog.json" /tmp/watchdog.json
-          for i in 1 2 3; do
-            git -C "$STATE_DIR" fetch -q origin main || true
-            git -C "$STATE_DIR" reset -q origin/main || true
-            cp /tmp/watchdog.json "$STATE_DIR/watchdog.json"
-            git -C "$STATE_DIR" add -A watchdog.json 2>/dev/null || true
-            if git -C "$STATE_DIR" diff --cached --quiet; then exit 0; fi
-            git -C "$STATE_DIR" commit -q --amend --no-edit -m "watchdog $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-              || git -C "$STATE_DIR" commit -q -m "watchdog $(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
-            if git -C "$STATE_DIR" push -q --force-with-lease origin HEAD:main; then exit 0; fi
-            sleep 3
-          done
-          echo "watchdog.json push failed" >&2
-          exit 1
+        run: bash .github/scripts/watchdog_save.sh
 
       - name: next watchdog
         # GitHub cron fires unreliably here, so watchdog starts the next run
@@ -86,17 +55,6 @@ jobs:
         if: always() && (github.event_name != 'workflow_dispatch' || inputs.chain != 'false')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
+        run: |-
           sleep 1650
-          for i in 1 2 3; do
-            code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/watchdog.yml/dispatches" \
-              -d '{"ref":"main"}') || code=000
-            echo "next-watchdog dispatch: HTTP $code"
-            if [ "$code" = "204" ]; then exit 0; fi
-            sleep 5
-          done
-          echo "next-watchdog dispatch failed" >&2
-          exit 1
+          bash .github/scripts/dispatch.sh watchdog.yml 3 5

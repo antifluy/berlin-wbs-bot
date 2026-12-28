@@ -6,19 +6,31 @@ on:
       - 'wbsbot/**'
       - 'portals/**'
       - 'tests/**'
+      - 'scripts/**'
       - '.github/scripts/**'
       - '.github/workflows/flatbot.yml'
       - '.github/workflows/watchdog.yml'
       - '.github/workflows/tests.yml'
+      - 'flatbot.py'
+      - 'watchdog.py'
+      - 'config.json'
+      - 'portals.json'
+      - 'requirements.txt'
   pull_request:
     paths:
       - 'wbsbot/**'
       - 'portals/**'
       - 'tests/**'
+      - 'scripts/**'
       - '.github/scripts/**'
       - '.github/workflows/flatbot.yml'
       - '.github/workflows/watchdog.yml'
       - '.github/workflows/tests.yml'
+      - 'flatbot.py'
+      - 'watchdog.py'
+      - 'config.json'
+      - 'portals.json'
+      - 'requirements.txt'
   workflow_dispatch:
 
 permissions:
@@ -39,7 +51,7 @@ jobs:
           python-version: "3.12"
 
       - name: deps
-        run: pip install httpx beautifulsoup4
+        run: pip install httpx beautifulsoup4 pyyaml
 
       - name: unittest
         env:
